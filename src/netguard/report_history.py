@@ -302,6 +302,99 @@ class ReportHistoryStore:
                 'last_sync_at': self.last_sync_at,
             }
 
+    def known_message_ids(self) -> set[str]:
+        with self._lock:
+            return {
+                r.message_id
+                for r in self.records.values()
+                if r.message_id
+            }
+
+    def filter_dates_by_range(
+        self,
+        range_key: str,
+        today: Optional[dt.date] = None,
+    ) -> list[str]:
+        """按范围筛选日期：week(近7天) / month(近30天) / year(近365天) / all(全部)。"""
+        all_dates = self.all_dates_desc()
+        if range_key == 'all':
+            return all_dates
+        base = today or dt.date.today()
+        days_map = {'week': 7, 'month': 30, 'year': 365}
+        span = days_map.get(range_key)
+        if span is None:
+            return all_dates
+        cutoff = (base - dt.timedelta(days=span - 1)).isoformat()
+        return [d for d in all_dates if d >= cutoff]
+
+    def export_dates(
+        self,
+        dates: list[str],
+        output_path: Path,
+        *,
+        as_markdown: bool = True,
+        ascending: bool = True,
+    ) -> int:
+        """将指定日期的早报/晚报导出为 Markdown 或纯文本，返回导出天数。"""
+        ordered = sorted(set(dates), reverse=not ascending)
+        if not ordered:
+            return 0
+        lines: list[str] = []
+        if as_markdown:
+            lines.append('# 历史工作日报导出')
+            lines.append('')
+            lines.append(
+                f'> 导出时间：{dt.datetime.now():%Y-%m-%d %H:%M:%S}  '
+                f'｜ 共 {len(ordered)} 天（{ordered[0]} ~ {ordered[-1]}）'
+            )
+            lines.append('')
+        else:
+            lines.append('================ 历史工作日报导出 ================')
+            lines.append(
+                f'导出时间：{dt.datetime.now():%Y-%m-%d %H:%M:%S} ｜ '
+                f'共 {len(ordered)} 天（{ordered[0]} ~ {ordered[-1]}）'
+            )
+            lines.append('')
+
+        for d_str in ordered:
+            m_rec, a_rec = self.get_by_date(d_str)
+            if as_markdown:
+                lines.append(f'## {d_str}')
+                lines.append('')
+                if m_rec is not None:
+                    lines.append(f'### ☀️ 早报 · {m_rec.subject}')
+                    lines.append(f'- 发送时间：{m_rec.sent_at}')
+                    lines.append('')
+                    lines.append('```text')
+                    lines.append(m_rec.body)
+                    lines.append('```')
+                    lines.append('')
+                if a_rec is not None:
+                    lines.append(f'### 🌙 晚报 · {a_rec.subject}')
+                    lines.append(f'- 发送时间：{a_rec.sent_at}')
+                    lines.append('')
+                    lines.append('```text')
+                    lines.append(a_rec.body)
+                    lines.append('```')
+                    lines.append('')
+            else:
+                lines.append(f'==================== {d_str} ====================')
+                if m_rec is not None:
+                    lines.append(f'【早报】{m_rec.subject} ({m_rec.sent_at})')
+                    lines.append(m_rec.body)
+                    lines.append('')
+                if a_rec is not None:
+                    lines.append(f'【晚报】{a_rec.subject} ({a_rec.sent_at})')
+                    lines.append(a_rec.body)
+                    lines.append('')
+
+        target = Path(output_path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        temp = target.with_name(target.name + '.tmp')
+        temp.write_text('\n'.join(lines).rstrip() + '\n', encoding='utf-8')
+        os.replace(temp, target)
+        return len(ordered)
+
 
 __all__ = [
     'HistoryRecord',

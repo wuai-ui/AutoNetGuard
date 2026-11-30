@@ -2152,9 +2152,12 @@ class MailService:
         self,
         config: Optional[MailConfig] = None,
         imap_password: Optional[str] = None,
-        max_messages: int = 200,
+        max_messages: Optional[int] = None,
     ) -> dict:
-        """只读扫描当前登录邮箱的「已发送」文件夹，提取并本地归档历史早报与晚报。"""
+        """只读扫描当前登录邮箱的「已发送」文件夹，全量提取并本地归档历史早报与晚报。
+
+        max_messages=None 时全量拉取文件夹内所有邮件（并跳过已归档的 Message-ID 加速）。
+        """
         if self.history_store is None:
             raise MailError('历史日报存储未初始化')
         cfg = (
@@ -2211,8 +2214,11 @@ class MailService:
             raw_uids = data[0].split() if data and data[0] else []
             uids = sorted(
                 {int(raw) for raw in raw_uids if raw.isdigit()}
-            )[-max_messages:]
+            )
+            if max_messages is not None and max_messages > 0:
+                uids = uids[-max_messages:]
 
+            known_ids = self.history_store.known_message_ids()
             matched = 0
             saved = 0
             for uid in uids:
@@ -2244,6 +2250,12 @@ class MailService:
                     ):
                         continue
                     if '[autonetguard]' in subj.lower() or '[draft]' in subj.lower():
+                        continue
+                    msg_id = str(
+                        hdr_msg.get('Message-ID', '') or ''
+                    ).strip()
+                    if msg_id and msg_id in known_ids:
+                        matched += 1
                         continue
 
                     typ, full_data = connection.uid(

@@ -19,7 +19,8 @@ import queue
 import threading
 import tkinter as tk
 from dataclasses import replace
-from tkinter import messagebox
+from pathlib import Path
+from tkinter import filedialog, messagebox
 from typing import Callable, Optional
 
 import customtkinter as ctk
@@ -1705,7 +1706,7 @@ class MainWindow:
             done,
         )
 
-    # ================= 3.5 历史日报（按日期查看已发送早报/晚报） =================
+    # ================= 3.5 历史日报（按日期查看、多选与导出） =================
     def _build_history_page(self) -> None:
         page = ctk.CTkFrame(
             self._content_host, fg_color=C_CANVAS, corner_radius=0
@@ -1716,11 +1717,14 @@ class MainWindow:
         self._pages['history'] = page
         self._selected_history_date: Optional[str] = None
         self._history_date_btns: dict[str, ctk.CTkButton] = {}
+        self._history_checked_dates: set[str] = set()
+        self._history_check_vars: dict[str, tk.BooleanVar] = {}
+        self._history_visible_dates: list[str] = []
 
-        # 顶部两行工具卡片
+        # 顶部三行紧凑工具卡片（统计 / 搜索与同步 / 快捷勾选与导出）
         top = _make_card(page)
         top.grid(
-            row=0, column=0, columnspan=2, sticky='ew', padx=22, pady=(16, 10)
+            row=0, column=0, columnspan=2, sticky='ew', padx=22, pady=(14, 10)
         )
         top_inner = ctk.CTkFrame(top, fg_color='transparent')
         top_inner.pack(fill='x', padx=16, pady=10)
@@ -1741,15 +1745,26 @@ class MainWindow:
         )
         self._hist_stats_lbl.pack(side='right')
 
+        ctk.CTkLabel(
+            top_inner,
+            text=(
+                '💡 若同步仅拉到近 30 天邮件，请到邮箱网页端「设置 → 客户端设置 → 收取选项」'
+                '将 IMAP 收取范围改为「全部」并保存，再点右侧同步即可拉取全部历史。'
+            ),
+            font=(_FONT, 11),
+            text_color=C_MUTED,
+            anchor='w',
+        ).pack(fill='x', pady=(2, 6))
+
         r2 = ctk.CTkFrame(top_inner, fg_color='transparent')
-        r2.pack(fill='x', pady=(8, 0))
+        r2.pack(fill='x')
         self._hist_search_var = tk.StringVar(value='')
         search_box = ctk.CTkEntry(
             r2,
             textvariable=self._hist_search_var,
-            placeholder_text='按日期、主题或项目关键字搜索历史早报/晚报…',
-            width=320,
-            height=32,
+            placeholder_text='按日期、主题或项目关键字搜索…',
+            width=260,
+            height=30,
         )
         search_box.pack(side='left')
         search_box.bind('<Return>', lambda *_: self._refresh_history_page())
@@ -1758,8 +1773,8 @@ class MainWindow:
             r2,
             text='搜索',
             font=(_FONT, 12),
-            height=32,
-            width=64,
+            height=30,
+            width=58,
             fg_color=C_NEUTRAL_BTN,
             hover_color=C_NEUTRAL_HOVER,
             text_color=C_TEXT,
@@ -1767,23 +1782,73 @@ class MainWindow:
         ).pack(side='left', padx=(6, 0))
 
         self._hist_sync_status = ctk.CTkLabel(
-            r2, text='', font=(_FONT, 12), text_color=C_PRIMARY
+            r2, text='', font=(_FONT, 11), text_color=C_PRIMARY
         )
-        self._hist_sync_status.pack(side='left', padx=(12, 0))
+        self._hist_sync_status.pack(side='left', padx=(10, 0))
 
         self._hist_sync_btn = ctk.CTkButton(
             r2,
-            text='🔄 从邮箱「已发送」同步历史',
+            text='🔄 同步邮箱「已发送」全部历史',
             font=(_FONT, 12, 'bold'),
-            height=32,
+            height=30,
             fg_color=C_PRIMARY,
             hover_color=C_PRIMARY_HOVER,
             command=self._sync_sent_history,
         )
         self._hist_sync_btn.pack(side='right')
 
-        # 左侧日期列表
-        left_card = _make_card(page, width=280)
+        # 第 3 行：快捷范围勾选 + 导出按钮
+        r3 = ctk.CTkFrame(top_inner, fg_color='transparent')
+        r3.pack(fill='x', pady=(8, 0))
+        ctk.CTkLabel(
+            r3, text='快速勾选：', font=(_FONT, 12), text_color=C_MUTED
+        ).pack(side='left')
+        for label, rkey in (
+            ('最近一周', 'week'),
+            ('最近一月', 'month'),
+            ('最近一年', 'year'),
+            ('全部', 'all'),
+        ):
+            ctk.CTkButton(
+                r3,
+                text=label,
+                font=(_FONT, 11),
+                height=28,
+                width=72,
+                fg_color='#EFF6FF',
+                hover_color='#DBEAFE',
+                text_color=C_PRIMARY,
+                command=lambda k=rkey: self._select_history_range(k),
+            ).pack(side='left', padx=3)
+        ctk.CTkButton(
+            r3,
+            text='清空勾选',
+            font=(_FONT, 11),
+            height=28,
+            width=68,
+            fg_color=C_NEUTRAL_BTN,
+            hover_color=C_NEUTRAL_HOVER,
+            text_color=C_TEXT,
+            command=self._clear_history_checks,
+        ).pack(side='left', padx=(3, 10))
+
+        self._hist_checked_lbl = ctk.CTkLabel(
+            r3, text='已勾选 0 天', font=(_FONT, 12, 'bold'), text_color=C_TEXT
+        )
+        self._hist_checked_lbl.pack(side='left')
+
+        ctk.CTkButton(
+            r3,
+            text='📤 导出选中日报 (.md / .txt)',
+            font=(_FONT, 12, 'bold'),
+            height=30,
+            fg_color=C_SUCCESS,
+            hover_color='#047857',
+            command=self._export_checked_history,
+        ).pack(side='right')
+
+        # 左侧日期列表（带多选勾选框）
+        left_card = _make_card(page, width=300)
         left_card.grid(
             row=1, column=0, sticky='nsew', padx=(22, 10), pady=(0, 18)
         )
@@ -1793,7 +1858,7 @@ class MainWindow:
 
         ctk.CTkLabel(
             left_card,
-            text='按日期查看（最新在前）',
+            text='按日期查看 / 勾选导出（最新在前）',
             font=(_FONT, 12, 'bold'),
             text_color=C_MUTED,
         ).grid(row=0, column=0, sticky='w', padx=14, pady=(12, 6))
@@ -1948,21 +2013,26 @@ class MainWindow:
         for child in self._hist_date_scroll.winfo_children():
             child.destroy()
         self._history_date_btns.clear()
+        self._history_check_vars.clear()
+        self._history_visible_dates = [d[0] for d in dates]
+        valid_set = set(self._history_visible_dates)
+        self._history_checked_dates &= valid_set
 
         if not dates:
             ctk.CTkLabel(
                 self._hist_date_scroll,
-                text='暂无历史记录\n请点击上方「同步邮箱已发送历史」',
+                text='暂无历史记录\n请点击上方「同步邮箱已发送全部历史」',
                 font=(_FONT, 12),
                 text_color=C_MUTED,
                 justify='center',
             ).pack(pady=30)
+            self._update_checked_count_label()
             self._render_history_detail(None)
             return
 
         if (
             self._selected_history_date is None
-            or self._selected_history_date not in [d[0] for d in dates]
+            or self._selected_history_date not in valid_set
         ):
             self._selected_history_date = dates[0][0]
 
@@ -1973,22 +2043,123 @@ class MainWindow:
             if has_a:
                 tags.append('🌙晚')
             is_sel = d_str == self._selected_history_date
+
+            row = ctk.CTkFrame(
+                self._hist_date_scroll, fg_color='transparent'
+            )
+            row.pack(fill='x', pady=2)
+
+            chk_var = tk.BooleanVar(
+                value=(d_str in self._history_checked_dates)
+            )
+            self._history_check_vars[d_str] = chk_var
+            ctk.CTkCheckBox(
+                row,
+                text='',
+                width=24,
+                checkbox_width=18,
+                checkbox_height=18,
+                variable=chk_var,
+                command=lambda d=d_str, v=chk_var: self._on_history_check_toggle(
+                    d, v
+                ),
+            ).pack(side='left', padx=(2, 2))
+
             btn = ctk.CTkButton(
-                self._hist_date_scroll,
-                text=f'{_date_label(d_str)}   {" ".join(tags)}',
+                row,
+                text=f'{_date_label(d_str)}  {" ".join(tags)}',
                 font=(_FONT, 12, 'bold' if is_sel else 'normal'),
                 anchor='w',
-                height=34,
+                height=32,
                 corner_radius=6,
                 fg_color='#DBEAFE' if is_sel else 'transparent',
                 hover_color='#EFF6FF',
                 text_color=C_PRIMARY if is_sel else C_TEXT,
                 command=lambda d=d_str: self._select_history_date(d),
             )
-            btn.pack(fill='x', pady=2)
+            btn.pack(side='left', fill='x', expand=True)
             self._history_date_btns[d_str] = btn
 
+        self._update_checked_count_label()
         self._render_history_detail(self._selected_history_date)
+
+    def _on_history_check_toggle(
+        self, date_str: str, var: tk.BooleanVar
+    ) -> None:
+        if var.get():
+            self._history_checked_dates.add(date_str)
+        else:
+            self._history_checked_dates.discard(date_str)
+        self._update_checked_count_label()
+
+    def _update_checked_count_label(self) -> None:
+        cnt = len(self._history_checked_dates)
+        self._hist_checked_lbl.configure(
+            text=f'已勾选 {cnt} 天',
+            text_color=C_PRIMARY if cnt > 0 else C_MUTED,
+        )
+
+    def _select_history_range(self, range_key: str) -> None:
+        matched = set(
+            self.daemon.history_store.filter_dates_by_range(range_key)
+        )
+        visible_matched = [
+            d for d in self._history_visible_dates if d in matched
+        ]
+        self._history_checked_dates = set(visible_matched)
+        for d_str, var in self._history_check_vars.items():
+            var.set(d_str in self._history_checked_dates)
+        self._update_checked_count_label()
+
+    def _clear_history_checks(self) -> None:
+        self._history_checked_dates.clear()
+        for var in self._history_check_vars.values():
+            var.set(False)
+        self._update_checked_count_label()
+
+    def _export_checked_history(self) -> None:
+        dates = sorted(self._history_checked_dates)
+        if not dates:
+            messagebox.showwarning(
+                '未勾选日期',
+                '请先勾选需要导出的日期（也可点击「最近一周 / 最近一月 / 最近一年 / 全部」一键勾选）。',
+                parent=self.root,
+            )
+            return
+        default_name = (
+            f'历史日报_{dates[0]}_至_{dates[-1]}.md'
+            if len(dates) > 1
+            else f'历史日报_{dates[0]}.md'
+        )
+        save_path = filedialog.asksaveasfilename(
+            parent=self.root,
+            title='导出历史日报',
+            initialfile=default_name,
+            defaultextension='.md',
+            filetypes=[
+                ('Markdown 文档 (*.md)', '*.md'),
+                ('纯文本文件 (*.txt)', '*.txt'),
+            ],
+        )
+        if not save_path:
+            return
+        as_md = not save_path.lower().endswith('.txt')
+        try:
+            count = self.daemon.history_store.export_dates(
+                dates, Path(save_path), as_markdown=as_md, ascending=True
+            )
+        except Exception as exc:
+            messagebox.showerror('导出失败', str(exc), parent=self.root)
+            return
+        self._hist_sync_status.configure(
+            text=f'✅ 已导出 {count} 天日报至 {Path(save_path).name}',
+            text_color=C_SUCCESS,
+        )
+        messagebox.showinfo(
+            '导出成功',
+            f'已成功导出 {count} 天历史日报至：\n{save_path}',
+            parent=self.root,
+        )
 
     def _select_history_date(self, date_str: str) -> None:
         self._selected_history_date = date_str

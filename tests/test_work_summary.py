@@ -615,6 +615,65 @@ class TestWorkSummaryAndSafetyLocks(unittest.TestCase):
         self.assertEqual(r_sum.date, '2026-11-26')
         self.assertEqual(r_sum.kind, 'afternoon')
 
+    def test_history_range_filter_and_export(self) -> None:
+        """测试历史日报按近一周/近一月/近一年/全部筛选以及导出 .md/.txt。"""
+        from netguard.report_history import HistoryRecord
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = ReportHistoryStore(root / 'report_history.json')
+            samples = [
+                ('2026-11-30', 'morning', '工作计划[2026-11-30]', '今日早报内容'),
+                ('2026-11-30', 'afternoon', '工作总结[2026-11-30]', '今日晚报内容'),
+                ('2026-11-10', 'morning', '工作计划[2026-11-10]', '三周前早报'),
+                ('2026-05-19', 'afternoon', '工作总结[2026-05-19]', '五月晚报内容'),
+                ('2025-01-10', 'afternoon', '工作总结[2025-01-10]', '去年晚报内容'),
+            ]
+            for d, k, s, b in samples:
+                store.upsert(
+                    HistoryRecord(
+                        date=d,
+                        kind=k,
+                        subject=s,
+                        sent_at=f'{d} 08:00:00',
+                        body=b,
+                    )
+                )
+
+            today = dt.date(2026, 11, 30)
+            self.assertEqual(
+                store.filter_dates_by_range('week', today=today),
+                ['2026-11-30'],
+            )
+            self.assertEqual(
+                store.filter_dates_by_range('month', today=today),
+                ['2026-11-30', '2026-11-10'],
+            )
+            self.assertEqual(
+                store.filter_dates_by_range('year', today=today),
+                ['2026-11-30', '2026-11-10', '2026-05-19'],
+            )
+            self.assertEqual(
+                len(store.filter_dates_by_range('all', today=today)), 4
+            )
+
+            md_path = root / 'out.md'
+            txt_path = root / 'out.txt'
+            cnt_md = store.export_dates(
+                ['2026-11-30', '2026-05-19'], md_path, as_markdown=True
+            )
+            cnt_txt = store.export_dates(
+                ['2026-11-30', '2026-05-19'], txt_path, as_markdown=False
+            )
+            self.assertEqual(cnt_md, 2)
+            self.assertEqual(cnt_txt, 2)
+            md_text = md_path.read_text(encoding='utf-8')
+            txt_text = txt_path.read_text(encoding='utf-8')
+            self.assertIn('## 2026-05-19', md_text)
+            self.assertIn('五月晚报内容', md_text)
+            self.assertIn('今日早报内容', txt_text)
+            self.assertIn('今日晚报内容', txt_text)
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)
