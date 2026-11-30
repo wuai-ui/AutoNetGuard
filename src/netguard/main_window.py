@@ -1,0 +1,3096 @@
+"""AutoNetGuard 现代化多页面桌面主界面（CustomTkinter）。
+
+架构与性能设计：
+- 单持久 UI 线程运行唯一 CTk 主窗口 + 右下角常驻提醒弹窗，线程安全通过队列通信；
+- 关闭主窗口仅隐藏到托盘（不销毁），再次打开 0ms 瞬开，后台隐藏时 0% UI 轮询开销；
+- 业务页面与设置页面彻底分离：
+  1. 总览工作台（Dashboard）
+  2. 定时计划（早报库存与未来排期）
+  3. 日报监控（傍晚 3 次扫描时间轴与安全预览）
+  4. 网卡控制（实时网卡与单次定时）
+  5. 运行日志（内置搜索与过滤）
+  6. 系统设置（纯净低频配置：网络 / 邮箱 / 扫描与提醒规则）
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import queue
+import threading
+import tkinter as tk
+from dataclasses import replace
+from tkinter import messagebox
+from typing import Callable, Optional
+
+import customtkinter as ctk
+
+from . import APP_NAME, __version__
+from .alerts import PersistentAlertPopup
+from .config import is_valid_hhmm, normalize_hhmm
+from .logging_utils import log
+from .mail import PROVIDERS, MailConfig
+from .paths import ICON_FILE, LOG_FILE
+from .scheduled_mail import (
+    GRACE_HOURS,
+    MAX_DAYS_AHEAD,
+    SLOT_LABELS,
+    ScheduledMail,
+    ScheduleSettings,
+    make_slot_id,
+)
+from .winutil import open_path
+
+_FONT = 'Microsoft YaHei UI'
+_MONO = 'Consolas'
+_WEEKDAYS = '一二三四五六日'
+
+# 现代浅色商务配色（Slate + Blue + Emerald + Amber + Rose）
+C_SIDEBAR = '#0F172A'
+C_SIDEBAR_HOVER = '#1E293B'
+C_SIDEBAR_ACTIVE = '#2563EB'
+C_CANVAS = '#F1F5F9'
+C_CARD = '#FFFFFF'
+C_BORDER = '#E2E8F0'
+C_TEXT = '#0F172A'
+C_MUTED = '#64748B'
+C_PRIMARY = '#2563EB'
+C_PRIMARY_HOVER = '#1D4ED8'
+C_SUCCESS = '#059669'
+C_SUCCESS_BG = '#ECFDF5'
+C_WARN = '#D97706'
+C_WARN_BG = '#FFFBEB'
+C_DANGER = '#DC2626'
+C_DANGER_BG = '#FEF2F2'
+C_NEUTRAL_BTN = '#E2E8F0'
+C_NEUTRAL_HOVER = '#CBD5E1'
+
+
+def _date_label(date_str: str) -> str:
+    try:
+        day = dt.date.fromisoformat(date_str)
+    except ValueError:
+        return date_str
+    today = dt.date.today()
+    weekday = _WEEKDAYS[day.weekday()]
+    tag = ''
+    if day == today:
+        tag = '（今天）'
+    elif day == today + dt.timedelta(days=1):
+        tag = '（明天）'
+    if day.year == today.year:
+        return f'{day.month}月{day.day}日 周{weekday}{tag}'
+    return f'{day.year}年{day.month}月{day.day}日 周{weekday}'
+
+
+def _parse_date(text: str) -> Optional[dt.date]:
+    try:
+        return dt.datetime.strptime(
+            text.strip().replace('/', '-'), '%Y-%m-%d'
+        ).date()
+    except (ValueError, AttributeError):
+        return None
+
+
+def _int_or(value: str, default: int) -> int:
+    try:
+        return int(str(value).strip())
+    except (TypeError, ValueError):
+        return default
+
+
+def _make_card(parent, **kwargs) -> ctk.CTkFrame:
+    opts = {
+        'fg_color': C_CARD,
+        'corner_radius': 12,
+        'border_width': 1,
+        'border_color': C_BORDER,
+    }
+    opts.update(kwargs)
+    return ctk.CTkFrame(parent, **opts)
+
+
+class MainWindow:
+    """现代化多页面桌面主窗口（运行于专用 UI 线程）。"""
+
+    def __init__(self, root: ctk.CTk, daemon) -> None:
+        self.root = root
+        self.daemon = daemon
+        self.current_page = 'dashboard'
+        self._visible = False
+        self._expanded_dates: set[str] = set()
+        self._selected_slot_meta: Optional[dict] = None
+        self._selected_slot_item: Optional[ScheduledMail] = None
+        self._slot_widgets: dict[str, ctk.CTkButton] = {}
+        self._nav_buttons: dict[str, ctk.CTkButton] = {}
+        self._pages: dict[str, ctk.CTkFrame] = {}
+        self._last_dashboard_sig: tuple = ()
+
+        self._setup_root()
+        self._build_layout()
+        self.switch_page('dashboard')
+
+    def _setup_root(self) -> None:
+        self.root.title(f'{APP_NAME} · 智能网卡与汇报助手')
+        self.root.geometry('1120x740')
+        self.root.minsize(980, 640)
+        self.root.configure(fg_color=C_CANVAS)
+        try:
+            if ICON_FILE.exists():
+                self.root.iconbitmap(str(ICON_FILE))
+        except Exception:
+            pass
+        self.root.protocol('WM_DELETE_WINDOW', self.hide)
+        self._center_window()
+
+    def _center_window(self) -> None:
+        self.root.update_idletasks()
+        w, h = 1120, 740
+        sw = self.root.winfo_screenwidth()
+        sh = self.root.winfo_screenheight()
+        x = max(20, (sw - w) // 2)
+        y = max(20, (sh - h) // 2 - 20)
+        self.root.geometry(f'{w}x{h}+{x}+{y}')
+
+    def show(self, page: Optional[str] = None) -> None:
+        self._visible = True
+        self.root.deiconify()
+        self.root.lift()
+        try:
+            self.root.focus_force()
+        except Exception:
+            pass
+        if page == 'schedule_tomorrow':
+            self.switch_page('schedule')
+            self._select_next_workday_morning()
+        elif page == 'schedule_today':
+            self.switch_page('schedule')
+            self._select_relative_morning(0)
+        elif page in self._pages:
+            self.switch_page(page)
+        else:
+            self.refresh_current_page()
+
+    def hide(self) -> None:
+        self._visible = False
+        self.root.withdraw()
+
+    def is_visible(self) -> bool:
+        return self._visible
+
+    # ================= 框架与侧边栏 =================
+    def _build_layout(self) -> None:
+        self.root.grid_columnconfigure(1, weight=1)
+        self.root.grid_rowconfigure(0, weight=1)
+
+        sidebar = ctk.CTkFrame(
+            self.root,
+            width=210,
+            corner_radius=0,
+            fg_color=C_SIDEBAR,
+        )
+        sidebar.grid(row=0, column=0, sticky='nsew')
+        sidebar.grid_propagate(False)
+        sidebar.grid_rowconfigure(8, weight=1)
+
+        # 品牌头
+        brand = ctk.CTkFrame(sidebar, fg_color='transparent')
+        brand.grid(row=0, column=0, sticky='ew', padx=16, pady=(20, 18))
+        ctk.CTkLabel(
+            brand,
+            text='🛡️ AutoNetGuard',
+            font=(_FONT, 16, 'bold'),
+            text_color='#F8FAFC',
+        ).pack(anchor='w')
+        ctk.CTkLabel(
+            brand,
+            text=f'v{__version__} · 智能守护与汇报',
+            font=(_FONT, 11),
+            text_color='#94A3B8',
+        ).pack(anchor='w', pady=(2, 0))
+
+        nav_items = [
+            ('dashboard', '🏠  总览工作台', 1),
+            ('schedule', '📅  定时计划', 2),
+            ('summary', '📨  晚报自动扫描', 3),
+            ('history', '📚  历史日报', 4),
+            ('network', '🌐  网卡控制', 5),
+            ('logs', '📋  运行日志', 6),
+        ]
+        for key, label, row in nav_items:
+            btn = ctk.CTkButton(
+                sidebar,
+                text=label,
+                font=(_FONT, 13),
+                anchor='w',
+                height=40,
+                corner_radius=8,
+                fg_color='transparent',
+                hover_color=C_SIDEBAR_HOVER,
+                text_color='#CBD5E1',
+                command=lambda k=key: self.switch_page(k),
+            )
+            btn.grid(row=row, column=0, sticky='ew', padx=12, pady=3)
+            self._nav_buttons[key] = btn
+
+        # 底部分割线 + 设置页入口
+        ctk.CTkFrame(
+            sidebar, height=1, fg_color='#1E293B'
+        ).grid(row=9, column=0, sticky='ew', padx=16, pady=(6, 8))
+
+        settings_btn = ctk.CTkButton(
+            sidebar,
+            text='⚙️  系统设置',
+            font=(_FONT, 13),
+            anchor='w',
+            height=40,
+            corner_radius=8,
+            fg_color='transparent',
+            hover_color=C_SIDEBAR_HOVER,
+            text_color='#CBD5E1',
+            command=lambda: self.switch_page('settings'),
+        )
+        settings_btn.grid(
+            row=10, column=0, sticky='ew', padx=12, pady=(0, 8)
+        )
+        self._nav_buttons['settings'] = settings_btn
+
+        self._sidebar_status_lbl = ctk.CTkLabel(
+            sidebar,
+            text='● 检测网络中…',
+            font=(_FONT, 11),
+            text_color='#94A3B8',
+            anchor='w',
+        )
+        self._sidebar_status_lbl.grid(
+            row=11, column=0, sticky='ew', padx=18, pady=(0, 14)
+        )
+
+        # 右侧内容容器
+        self._content_host = ctk.CTkFrame(
+            self.root, fg_color=C_CANVAS, corner_radius=0
+        )
+        self._content_host.grid(row=0, column=1, sticky='nsew')
+        self._content_host.grid_columnconfigure(0, weight=1)
+        self._content_host.grid_rowconfigure(0, weight=1)
+
+        self._build_dashboard_page()
+        self._build_schedule_page()
+        self._build_summary_page()
+        self._build_history_page()
+        self._build_network_page()
+        self._build_logs_page()
+        self._build_settings_page()
+
+    def switch_page(self, key: str) -> None:
+        if key not in self._pages:
+            return
+        self.current_page = key
+        for name, frame in self._pages.items():
+            if name == key:
+                frame.grid(row=0, column=0, sticky='nsew')
+            else:
+                frame.grid_forget()
+        for name, btn in self._nav_buttons.items():
+            if name == key:
+                btn.configure(
+                    fg_color=C_SIDEBAR_ACTIVE,
+                    hover_color=C_PRIMARY_HOVER,
+                    text_color='#FFFFFF',
+                )
+            else:
+                btn.configure(
+                    fg_color='transparent',
+                    hover_color=C_SIDEBAR_HOVER,
+                    text_color='#CBD5E1',
+                )
+        self.refresh_current_page()
+
+    def refresh_current_page(self) -> None:
+        self._update_sidebar_indicator()
+        if self.current_page == 'dashboard':
+            self._refresh_dashboard()
+        elif self.current_page == 'schedule':
+            self._refresh_schedule_list()
+        elif self.current_page == 'summary':
+            self._refresh_summary_page()
+        elif self.current_page == 'history':
+            self._refresh_history_page()
+        elif self.current_page == 'network':
+            self._refresh_network_page()
+        elif self.current_page == 'logs':
+            self._refresh_logs_page()
+        elif self.current_page == 'settings':
+            self._load_settings_into_form()
+
+    def periodic_tick(self) -> None:
+        """每 2 秒执行一次轻量级增量刷新（窗口隐藏时 0 开销）。"""
+        if not self._visible:
+            return
+        self._update_sidebar_indicator()
+        if self.current_page == 'dashboard':
+            self._refresh_dashboard(only_if_changed=True)
+        elif self.current_page == 'summary':
+            self._refresh_summary_page()
+        elif self.current_page == 'network':
+            self._refresh_network_status_only()
+
+    def _update_sidebar_indicator(self) -> None:
+        if self.daemon.adapter_up:
+            self._sidebar_status_lbl.configure(
+                text='● 网络在线', text_color='#34D399'
+            )
+        else:
+            self._sidebar_status_lbl.configure(
+                text='● 网络已断开', text_color='#F87171'
+            )
+
+    def _run_async(
+        self,
+        task: Callable[[], object],
+        on_done: Callable[[bool, object], None],
+    ) -> None:
+        def worker() -> None:
+            try:
+                res = task()
+                self.root.after(0, lambda: on_done(True, res))
+            except Exception as exc:
+                err = str(exc)
+                self.root.after(0, lambda: on_done(False, err))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    # ================= 1. 总览工作台 =================
+    def _build_dashboard_page(self) -> None:
+        page = ctk.CTkScrollableFrame(
+            self._content_host, fg_color=C_CANVAS, corner_radius=0
+        )
+        page.grid_columnconfigure((0, 1), weight=1)
+        self._pages['dashboard'] = page
+
+        # 顶部标题与快捷条
+        head = ctk.CTkFrame(page, fg_color='transparent')
+        head.grid(
+            row=0, column=0, columnspan=2, sticky='ew', padx=22, pady=(18, 12)
+        )
+        ctk.CTkLabel(
+            head,
+            text='总览工作台',
+            font=(_FONT, 22, 'bold'),
+            text_color=C_TEXT,
+        ).pack(side='left')
+
+        self._dash_net_badge = ctk.CTkLabel(
+            head,
+            text='检测中…',
+            font=(_FONT, 12, 'bold'),
+            corner_radius=14,
+            fg_color=C_SUCCESS_BG,
+            text_color=C_SUCCESS,
+            padx=14,
+            pady=4,
+        )
+        self._dash_net_badge.pack(side='left', padx=(14, 0))
+
+        # 快捷操作按钮
+        actions = ctk.CTkFrame(head, fg_color='transparent')
+        actions.pack(side='right')
+        ctk.CTkButton(
+            actions,
+            text='⚡ 立即断网',
+            font=(_FONT, 12),
+            height=32,
+            width=96,
+            fg_color='#FEE2E2',
+            hover_color='#FECACA',
+            text_color=C_DANGER,
+            command=lambda: self._run_async(
+                self.daemon.manual_disable,
+                lambda *_: self._refresh_dashboard(),
+            ),
+        ).pack(side='left', padx=4)
+        ctk.CTkButton(
+            actions,
+            text='🔌 立即开网',
+            font=(_FONT, 12),
+            height=32,
+            width=96,
+            fg_color=C_SUCCESS_BG,
+            hover_color='#D1FAE5',
+            text_color=C_SUCCESS,
+            command=lambda: self._run_async(
+                self.daemon.manual_enable,
+                lambda *_: self._refresh_dashboard(),
+            ),
+        ).pack(side='left', padx=4)
+        ctk.CTkButton(
+            actions,
+            text='⏰ 推迟 30 分钟',
+            font=(_FONT, 12),
+            height=32,
+            width=112,
+            fg_color=C_NEUTRAL_BTN,
+            hover_color=C_NEUTRAL_HOVER,
+            text_color=C_TEXT,
+            command=lambda: (
+                self.daemon.snooze(30),
+                self._refresh_dashboard(),
+            ),
+        ).pack(side='left', padx=4)
+
+        # 2×2 KPI 卡片
+        # 卡片 1：网络定时
+        c1 = _make_card(page)
+        c1.grid(row=1, column=0, sticky='nsew', padx=(22, 8), pady=8)
+        ctk.CTkLabel(
+            c1,
+            text='🌐 网卡定时守护',
+            font=(_FONT, 14, 'bold'),
+            text_color=C_TEXT,
+        ).pack(anchor='w', padx=16, pady=(14, 6))
+        self._dash_net_plan = ctk.CTkLabel(
+            c1,
+            text='',
+            font=(_FONT, 12),
+            text_color='#334155',
+            justify='left',
+            wraplength=390,
+        )
+        self._dash_net_plan.pack(anchor='w', padx=16, pady=(0, 10))
+        ctk.CTkButton(
+            c1,
+            text='管理网卡与单次定时 →',
+            font=(_FONT, 12),
+            height=30,
+            fg_color='#EFF6FF',
+            hover_color='#DBEAFE',
+            text_color=C_PRIMARY,
+            command=lambda: self.switch_page('network'),
+        ).pack(anchor='w', padx=16, pady=(0, 14))
+
+        # 卡片 2：早报库存
+        c2 = _make_card(page)
+        c2.grid(row=1, column=1, sticky='nsew', padx=(8, 22), pady=8)
+        ctk.CTkLabel(
+            c2,
+            text='☀️ 早上工作计划库存（每天仅发 1 次）',
+            font=(_FONT, 14, 'bold'),
+            text_color=C_TEXT,
+        ).pack(anchor='w', padx=16, pady=(14, 6))
+        self._dash_plan_info = ctk.CTkLabel(
+            c2,
+            text='',
+            font=(_FONT, 12),
+            text_color='#334155',
+            justify='left',
+            wraplength=390,
+        )
+        self._dash_plan_info.pack(anchor='w', padx=16, pady=(0, 10))
+        ctk.CTkButton(
+            c2,
+            text='去编写下个工作日计划 →',
+            font=(_FONT, 12),
+            height=30,
+            fg_color=C_PRIMARY,
+            hover_color=C_PRIMARY_HOVER,
+            text_color='#FFFFFF',
+            command=lambda: self.show('schedule_tomorrow'),
+        ).pack(anchor='w', padx=16, pady=(0, 14))
+
+        # 卡片 3：傍晚 3 次日报扫描
+        c3 = _make_card(page)
+        c3.grid(row=2, column=0, sticky='nsew', padx=(22, 8), pady=8)
+        ctk.CTkLabel(
+            c3,
+            text='🌙 傍晚日报自动扫描（精准 3 次）',
+            font=(_FONT, 14, 'bold'),
+            text_color=C_TEXT,
+        ).pack(anchor='w', padx=16, pady=(14, 6))
+        self._dash_summary_info = ctk.CTkLabel(
+            c3,
+            text='',
+            font=(_FONT, 12),
+            text_color='#334155',
+            justify='left',
+            wraplength=390,
+        )
+        self._dash_summary_info.pack(anchor='w', padx=16, pady=(0, 10))
+        ctk.CTkButton(
+            c3,
+            text='查看扫描时间轴与预览 →',
+            font=(_FONT, 12),
+            height=30,
+            fg_color='#EFF6FF',
+            hover_color='#DBEAFE',
+            text_color=C_PRIMARY,
+            command=lambda: self.switch_page('summary'),
+        ).pack(anchor='w', padx=16, pady=(0, 14))
+
+        # 卡片 4：待处理提醒
+        c4 = _make_card(page)
+        c4.grid(row=2, column=1, sticky='nsew', padx=(8, 22), pady=8)
+        ctk.CTkLabel(
+            c4,
+            text='🔔 待处理重要提醒',
+            font=(_FONT, 14, 'bold'),
+            text_color=C_TEXT,
+        ).pack(anchor='w', padx=16, pady=(14, 6))
+        self._dash_alerts_box = ctk.CTkFrame(c4, fg_color='transparent')
+        self._dash_alerts_box.pack(
+            fill='x', padx=16, pady=(0, 14)
+        )
+
+        # 底部：最近运行动态
+        log_card = _make_card(page)
+        log_card.grid(
+            row=3, column=0, columnspan=2, sticky='nsew', padx=22, pady=(8, 20)
+        )
+        log_head = ctk.CTkFrame(log_card, fg_color='transparent')
+        log_head.pack(fill='x', padx=16, pady=(12, 6))
+        ctk.CTkLabel(
+            log_head,
+            text='📋 最近运行动态',
+            font=(_FONT, 14, 'bold'),
+            text_color=C_TEXT,
+        ).pack(side='left')
+        ctk.CTkButton(
+            log_head,
+            text='查看完整日志 →',
+            font=(_FONT, 11),
+            height=26,
+            width=100,
+            fg_color=C_NEUTRAL_BTN,
+            hover_color=C_NEUTRAL_HOVER,
+            text_color=C_TEXT,
+            command=lambda: self.switch_page('logs'),
+        ).pack(side='right')
+        self._dash_log_box = ctk.CTkTextbox(
+            log_card,
+            height=150,
+            font=(_MONO, 11),
+            fg_color='#F8FAFC',
+            text_color='#334155',
+            border_width=1,
+            border_color=C_BORDER,
+        )
+        self._dash_log_box.pack(
+            fill='both', expand=True, padx=16, pady=(0, 14)
+        )
+
+    def _refresh_dashboard(self, only_if_changed: bool = False) -> None:
+        status_text = self.daemon.get_status_summary()
+        plan_text = self.daemon.get_plan_summary()
+        adapter_disp = self.daemon.get_current_adapter_display()
+        stock = self.daemon.mail.get_morning_plan_stock()
+        scans = self.daemon.mail.get_today_summary_schedule()
+        alerts = self.daemon.mail.get_active_alerts()
+        tail_lines = self._read_log_tail(8)
+
+        sig = (
+            status_text,
+            plan_text,
+            adapter_disp,
+            tuple(stock.items()),
+            tuple((s['time'], s['status'], s['detail']) for s in scans),
+            tuple((a['key'], a['title'], a['message']) for a in alerts),
+            tuple(tail_lines),
+        )
+        if only_if_changed and sig == self._last_dashboard_sig:
+            return
+        self._last_dashboard_sig = sig
+
+        if not self.daemon.adapter_up:
+            self._dash_net_badge.configure(
+                text='● 网络已断开',
+                fg_color=C_DANGER_BG,
+                text_color=C_DANGER,
+            )
+        elif self.daemon.is_paused_today():
+            self._dash_net_badge.configure(
+                text='● 今日暂停断网',
+                fg_color=C_WARN_BG,
+                text_color=C_WARN,
+            )
+        else:
+            self._dash_net_badge.configure(
+                text='● 网络正常在线',
+                fg_color=C_SUCCESS_BG,
+                text_color=C_SUCCESS,
+            )
+
+        self._dash_net_plan.configure(
+            text=f'管理网卡：{adapter_disp}\n{plan_text}'
+        )
+
+        if not stock['today_is_workday']:
+            today_m = f'🏖️ 今日为{stock["today_day_label"]}（已自动跳过）'
+        elif stock['today_sent']:
+            today_m = '✅ 已发送（已锁）'
+        else:
+            today_m = '⏳ 今日未发'
+        next_d = stock['next_workday_date']
+        next_m = (
+            '✅ 已备好'
+            if stock['next_workday_ready']
+            else '⚠️ 尚未编写！'
+        )
+        self._dash_plan_info.configure(
+            text=(
+                f'今日早报：{today_m}\n'
+                f'下个工作日（{_date_label(next_d)}）：{next_m}\n'
+                f'未来工作日连续库存：{stock["consecutive_days"]} 天'
+                f'（共 {stock["total_future_days"]} 篇已写）'
+            ),
+            text_color=(
+                C_WARN if not stock['next_workday_ready'] else '#334155'
+            ),
+        )
+
+        scan_lines = []
+        icon_map = {
+            'sent': '✅',
+            'skipped': '⏭️',
+            'missed': '⚪',
+            'expired': '⚪',
+            'pending': '⏳',
+        }
+        for s in scans:
+            scan_lines.append(
+                f'{icon_map.get(s["status"], "⏳")} '
+                f'第{s["slot"]}次 {s["time"]} — {s["detail"]}'
+            )
+        self._dash_summary_info.configure(text='\n'.join(scan_lines))
+
+        for child in self._dash_alerts_box.winfo_children():
+            child.destroy()
+        if not alerts:
+            ctk.CTkLabel(
+                self._dash_alerts_box,
+                text='✅ 一切正常，当前无待处理告警。',
+                font=(_FONT, 12),
+                text_color=C_SUCCESS,
+            ).pack(anchor='w', pady=6)
+        else:
+            for a in alerts:
+                fg = C_DANGER if a['level'] == 'danger' else C_WARN
+                row = ctk.CTkFrame(
+                    self._dash_alerts_box,
+                    fg_color=(
+                        C_DANGER_BG
+                        if a['level'] == 'danger'
+                        else C_WARN_BG
+                    ),
+                    corner_radius=8,
+                )
+                row.pack(fill='x', pady=3)
+                ctk.CTkLabel(
+                    row,
+                    text=f'⚠️ {a["title"]}',
+                    font=(_FONT, 12, 'bold'),
+                    text_color=fg,
+                ).pack(side='left', padx=10, pady=6)
+                ctk.CTkButton(
+                    row,
+                    text='处理',
+                    width=52,
+                    height=24,
+                    font=(_FONT, 11),
+                    fg_color=fg,
+                    hover_color=fg,
+                    command=lambda p=a['action_page']: self.show(p),
+                ).pack(side='right', padx=8, pady=5)
+
+        self._dash_log_box.configure(state='normal')
+        self._dash_log_box.delete('1.0', 'end')
+        self._dash_log_box.insert('1.0', '\n'.join(tail_lines))
+        self._dash_log_box.configure(state='disabled')
+
+    # ================= 2. 定时计划（早报与排期） =================
+    def _build_schedule_page(self) -> None:
+        page = ctk.CTkFrame(
+            self._content_host, fg_color=C_CANVAS, corner_radius=0
+        )
+        page.grid_columnconfigure(0, weight=0)
+        page.grid_columnconfigure(1, weight=1)
+        page.grid_rowconfigure(1, weight=1)
+        self._pages['schedule'] = page
+
+        # 顶部工具条（上下两行布局，任何缩放比例均不裁切）
+        top = _make_card(page)
+        top.grid(
+            row=0, column=0, columnspan=2, sticky='ew', padx=22, pady=(16, 10)
+        )
+        top_inner = ctk.CTkFrame(top, fg_color='transparent')
+        top_inner.pack(fill='x', padx=16, pady=10)
+
+        row1 = ctk.CTkFrame(top_inner, fg_color='transparent')
+        row1.pack(fill='x')
+        ctk.CTkLabel(
+            row1,
+            text='📅 定时计划（提前写早报 / 晚报）',
+            font=(_FONT, 17, 'bold'),
+            text_color=C_TEXT,
+        ).pack(side='left')
+        ctk.CTkLabel(
+            row1,
+            text='优先级最高：若已填写当日晚报，傍晚自动扫描将自动跳过',
+            font=(_FONT, 11),
+            text_color=C_PRIMARY,
+        ).pack(side='right')
+
+        self._sched_stock_lbl = ctk.CTkLabel(
+            top_inner,
+            text='',
+            font=(_FONT, 12),
+            text_color=C_MUTED,
+            anchor='w',
+        )
+        self._sched_stock_lbl.pack(fill='x', pady=(4, 8))
+
+        row2 = ctk.CTkFrame(top_inner, fg_color='transparent')
+        row2.pack(fill='x')
+        self._sched_hide_off_var = tk.BooleanVar(value=True)
+        ctk.CTkCheckBox(
+            row2,
+            text='仅看工作日',
+            font=(_FONT, 12),
+            variable=self._sched_hide_off_var,
+            command=self._refresh_schedule_list,
+            width=95,
+        ).pack(side='left', padx=(0, 12))
+        self._sched_history_var = tk.BooleanVar(value=False)
+        ctk.CTkCheckBox(
+            row2,
+            text='近 7 天历史',
+            font=(_FONT, 12),
+            variable=self._sched_history_var,
+            command=self._refresh_schedule_list,
+            width=95,
+        ).pack(side='left', padx=(0, 12))
+
+        ctk.CTkButton(
+            row2,
+            text='刷新',
+            font=(_FONT, 12),
+            height=30,
+            width=64,
+            fg_color=C_NEUTRAL_BTN,
+            hover_color=C_NEUTRAL_HOVER,
+            text_color=C_TEXT,
+            command=self._refresh_schedule_list,
+        ).pack(side='right', padx=(6, 0))
+        ctk.CTkButton(
+            row2,
+            text='＋ 自定义定时',
+            font=(_FONT, 12, 'bold'),
+            height=30,
+            width=112,
+            fg_color=C_PRIMARY,
+            hover_color=C_PRIMARY_HOVER,
+            command=self._open_custom_schedule_dialog,
+        ).pack(side='right', padx=4)
+        ctk.CTkButton(
+            row2,
+            text='定位下个工作日早报',
+            font=(_FONT, 12),
+            height=30,
+            width=140,
+            fg_color='#EFF6FF',
+            hover_color='#DBEAFE',
+            text_color=C_PRIMARY,
+            command=self._select_next_workday_morning,
+        ).pack(side='right', padx=4)
+
+        # 左侧未来日期卡片树
+        left_card = _make_card(page, width=360)
+        left_card.grid(
+            row=1, column=0, sticky='nsew', padx=(22, 10), pady=(0, 18)
+        )
+        left_card.grid_propagate(False)
+        left_card.grid_rowconfigure(1, weight=1)
+        left_card.grid_columnconfigure(0, weight=1)
+
+        ctk.CTkLabel(
+            left_card,
+            text='未来排期列表（点击日期展开 / 点击时段编辑）',
+            font=(_FONT, 12, 'bold'),
+            text_color=C_MUTED,
+        ).grid(row=0, column=0, sticky='w', padx=14, pady=(12, 6))
+
+        self._sched_scroll = ctk.CTkScrollableFrame(
+            left_card, fg_color='transparent'
+        )
+        self._sched_scroll.grid(
+            row=1, column=0, sticky='nsew', padx=8, pady=(0, 10)
+        )
+
+        # 右侧现代编辑器
+        editor = _make_card(page)
+        editor.grid(
+            row=1, column=1, sticky='nsew', padx=(0, 22), pady=(0, 18)
+        )
+        editor.grid_columnconfigure(0, weight=1)
+        editor.grid_rowconfigure(4, weight=1)
+
+        ed_head = ctk.CTkFrame(editor, fg_color='transparent')
+        ed_head.grid(row=0, column=0, sticky='ew', padx=18, pady=(14, 6))
+        self._ed_title_lbl = ctk.CTkLabel(
+            ed_head,
+            text='请选择左侧的上午或下午时段',
+            font=(_FONT, 15, 'bold'),
+            text_color=C_TEXT,
+        )
+        self._ed_title_lbl.pack(side='left')
+        self._ed_status_lbl = ctk.CTkLabel(
+            ed_head,
+            text='',
+            font=(_FONT, 12),
+            text_color=C_MUTED,
+        )
+        self._ed_status_lbl.pack(side='right')
+
+        # 收件人
+        r1 = ctk.CTkFrame(editor, fg_color='transparent')
+        r1.grid(row=1, column=0, sticky='ew', padx=18, pady=4)
+        r1.grid_columnconfigure(1, weight=1)
+        ctk.CTkLabel(
+            r1, text='收件人：', font=(_FONT, 12), width=62, anchor='w'
+        ).grid(row=0, column=0, sticky='w')
+        self._ed_to_var = tk.StringVar(value='')
+        self._ed_to_entry = ctk.CTkEntry(
+            r1, textvariable=self._ed_to_var, font=(_FONT, 12), height=34
+        )
+        self._ed_to_entry.grid(row=0, column=1, sticky='ew')
+
+        # 主题 + 快捷模板按钮
+        r2 = ctk.CTkFrame(editor, fg_color='transparent')
+        r2.grid(row=2, column=0, sticky='ew', padx=18, pady=4)
+        r2.grid_columnconfigure(1, weight=1)
+        ctk.CTkLabel(
+            r2, text='主　题：', font=(_FONT, 12), width=62, anchor='w'
+        ).grid(row=0, column=0, sticky='w')
+        self._ed_subject_var = tk.StringVar(value='')
+        self._ed_subject_entry = ctk.CTkEntry(
+            r2,
+            textvariable=self._ed_subject_var,
+            font=(_FONT, 12),
+            height=34,
+        )
+        self._ed_subject_entry.grid(row=0, column=1, sticky='ew')
+        self._ed_fill_subj_btn = ctk.CTkButton(
+            r2,
+            text='填入默认主题',
+            font=(_FONT, 11),
+            width=96,
+            height=34,
+            fg_color=C_NEUTRAL_BTN,
+            hover_color=C_NEUTRAL_HOVER,
+            text_color=C_TEXT,
+            command=self._fill_default_subject,
+        )
+        self._ed_fill_subj_btn.grid(row=0, column=2, padx=(8, 0))
+
+        body_hdr = ctk.CTkFrame(editor, fg_color='transparent')
+        body_hdr.grid(row=3, column=0, sticky='ew', padx=18, pady=(8, 2))
+        ctk.CTkLabel(
+            body_hdr,
+            text='邮件正文（纯文本，保留原有缩进与换行）：',
+            font=(_FONT, 12),
+            text_color=C_MUTED,
+        ).pack(side='left')
+        ctk.CTkLabel(
+            body_hdr,
+            text='🔒 每日早/晚报仅发 1 次；手写晚报优先于扫描',
+            font=(_FONT, 11),
+            text_color=C_MUTED,
+        ).pack(side='right')
+
+        self._ed_body = ctk.CTkTextbox(
+            editor,
+            font=(_FONT, 13),
+            fg_color='#F8FAFC',
+            border_width=1,
+            border_color=C_BORDER,
+            corner_radius=8,
+        )
+        self._ed_body.grid(
+            row=4, column=0, sticky='nsew', padx=18, pady=(0, 10)
+        )
+
+        # 底部操作按钮条
+        bar = ctk.CTkFrame(editor, fg_color='transparent')
+        bar.grid(row=5, column=0, sticky='ew', padx=18, pady=(0, 16))
+        self._ed_save_btn = ctk.CTkButton(
+            bar,
+            text='💾 保存计划',
+            font=(_FONT, 12, 'bold'),
+            height=36,
+            width=112,
+            fg_color=C_PRIMARY,
+            hover_color=C_PRIMARY_HOVER,
+            command=self._save_schedule_slot,
+        )
+        self._ed_save_btn.pack(side='left')
+        self._ed_send_btn = ctk.CTkButton(
+            bar,
+            text='🚀 立即发送',
+            font=(_FONT, 12),
+            height=36,
+            width=102,
+            fg_color=C_SUCCESS,
+            hover_color='#047857',
+            command=self._send_schedule_slot_now,
+        )
+        self._ed_send_btn.pack(side='left', padx=(8, 0))
+        self._ed_clear_btn = ctk.CTkButton(
+            bar,
+            text='清空内容',
+            font=(_FONT, 12),
+            height=36,
+            width=84,
+            fg_color=C_NEUTRAL_BTN,
+            hover_color=C_NEUTRAL_HOVER,
+            text_color=C_TEXT,
+            command=self._clear_schedule_slot,
+        )
+        self._ed_clear_btn.pack(side='left', padx=(8, 0))
+        self._ed_delete_btn = ctk.CTkButton(
+            bar,
+            text='删除自定义',
+            font=(_FONT, 12),
+            height=36,
+            width=92,
+            fg_color=C_DANGER_BG,
+            hover_color='#FECACA',
+            text_color=C_DANGER,
+            command=self._delete_custom_slot,
+        )
+        self._ed_delete_btn.pack(side='left', padx=(8, 0))
+
+        self._set_editor_state(False, False)
+
+    def _fill_default_subject(self) -> None:
+        if not self._selected_slot_meta:
+            return
+        d = self._selected_slot_meta['date']
+        slot = self._selected_slot_meta['slot']
+        if slot == 'morning':
+            self._ed_subject_var.set(f'工作计划[{d}]')
+        elif slot == 'afternoon':
+            self._ed_subject_var.set(f'工作总结[{d}]')
+        else:
+            self._ed_subject_var.set(f'工作计划[{d}]')
+
+    def _set_editor_state(self, enabled: bool, allow_delete: bool) -> None:
+        state = 'normal' if enabled else 'disabled'
+        self._ed_to_entry.configure(state=state)
+        self._ed_subject_entry.configure(state=state)
+        self._ed_fill_subj_btn.configure(state=state)
+        self._ed_body.configure(state=state)
+        self._ed_save_btn.configure(state=state)
+        self._ed_send_btn.configure(state=state)
+        self._ed_clear_btn.configure(state=state)
+        self._ed_delete_btn.configure(
+            state=('normal' if enabled and allow_delete else 'disabled')
+        )
+
+    def _slot_badge(
+        self, date_str: str, slot: str, item: Optional[ScheduledMail]
+    ) -> tuple[str, str]:
+        if self.daemon.mail.is_daily_slot_sent(date_str, slot):
+            return '已发送(已锁)', C_SUCCESS
+        if item is None or not item.has_content():
+            return '未填写', C_MUTED
+        if item.status == 'sent':
+            return '已发送', C_SUCCESS
+        if item.status == 'failed':
+            return '发送失败', C_DANGER
+        if item.status == 'missed':
+            return '已错过', C_WARN
+        return '待发送', C_PRIMARY
+
+    def _refresh_schedule_list(self) -> None:
+        store = self.daemon.schedule_store
+        settings = store.snapshot_settings()
+        stock = self.daemon.mail.get_morning_plan_stock()
+        mail_cfg = self.daemon.mail.snapshot_config()
+        default_to = (
+            mail_cfg.mail_to.strip() or mail_cfg.smtp_username.strip()
+        )
+
+        next_d = stock['next_workday_date']
+        next_hint = (
+            f'下个工作日（{_date_label(next_d)}）已备好'
+            if stock['next_workday_ready']
+            else f'⚠️ 下个工作日（{_date_label(next_d)}）未编写'
+        )
+        self._sched_stock_lbl.configure(
+            text=(
+                f'上午 {settings.morning_time} / 傍晚 {settings.afternoon_time}（自动跳过周末与节假日）｜ '
+                f'未来工作日连续库存：{stock["consecutive_days"]} 天 ｜ {next_hint}'
+            ),
+            text_color=(
+                C_WARN if not stock['next_workday_ready'] else C_MUTED
+            ),
+        )
+
+        today = dt.date.today()
+        next_work = self.daemon.mail.next_mail_workday(today, mail_cfg)
+        if not self._expanded_dates:
+            self._expanded_dates.add(today.isoformat())
+            self._expanded_dates.add(next_work.isoformat())
+
+        start_date = (
+            today - dt.timedelta(days=7)
+            if self._sched_history_var.get()
+            else today
+        )
+        end_date = today + dt.timedelta(
+            days=max(1, settings.days_ahead) - 1
+        )
+        hide_off = bool(self._sched_hide_off_var.get())
+
+        grouped: dict[str, list[dict]] = {}
+        day = today
+        while day <= end_date:
+            d_str = day.isoformat()
+            is_work, _ = self.daemon.mail.get_day_work_status(day, mail_cfg)
+            if hide_off and not is_work:
+                day += dt.timedelta(days=1)
+                continue
+            for slot in ('morning', 'afternoon'):
+                item_id = make_slot_id(d_str, slot)
+                item = store.get(item_id)
+                t_text = settings.time_for(slot)
+                if item is not None and len(item.scheduled_at) >= 16:
+                    t_text = item.scheduled_at[11:16]
+                grouped.setdefault(d_str, []).append(
+                    {
+                        'id': item_id,
+                        'date': d_str,
+                        'slot': slot,
+                        'time': t_text,
+                        'scheduled_at': (
+                            item.scheduled_at
+                            if item is not None
+                            else f'{d_str} {t_text}'
+                        ),
+                        'item': item,
+                        'default_to': default_to,
+                    }
+                )
+            day += dt.timedelta(days=1)
+
+        for item in store.all_items():
+            if item.date < start_date.isoformat():
+                continue
+            if item.slot in ('morning', 'afternoon'):
+                if item.date >= today.isoformat():
+                    continue
+            t_text = (
+                item.scheduled_at[11:16]
+                if len(item.scheduled_at) >= 16
+                else '00:00'
+            )
+            grouped.setdefault(item.date, []).append(
+                {
+                    'id': item.id,
+                    'date': item.date,
+                    'slot': item.slot,
+                    'time': t_text,
+                    'scheduled_at': item.scheduled_at,
+                    'item': item,
+                    'default_to': default_to,
+                }
+            )
+
+        for child in self._sched_scroll.winfo_children():
+            child.destroy()
+        self._slot_widgets.clear()
+        self._all_slot_metas: dict[str, dict] = {}
+
+        selected_id = (
+            self._selected_slot_meta['id']
+            if self._selected_slot_meta
+            else None
+        )
+
+        for d_str in sorted(grouped.keys()):
+            entries = sorted(
+                grouped[d_str], key=lambda x: x['scheduled_at']
+            )
+            is_open = d_str in self._expanded_dates
+            arrow = '▼' if is_open else '▶'
+
+            # 日期分组头（标注周末/节假日/调休上班）
+            day_obj = _parse_date(d_str)
+            day_tag = ''
+            is_work_day = True
+            if day_obj is not None:
+                is_work_day, d_lbl = self.daemon.mail.get_day_work_status(
+                    day_obj, mail_cfg
+                )
+                if not is_work_day:
+                    day_tag = f'  🏖️ {d_lbl}·跳过'
+                elif d_lbl:
+                    day_tag = f'  💼 {d_lbl}'
+            filled_count = sum(
+                1
+                for e in entries
+                if e['item'] is not None and e['item'].has_content()
+            )
+            badge_str = f'（{filled_count} 条已填）' if filled_count else ''
+            hdr_btn = ctk.CTkButton(
+                self._sched_scroll,
+                text=f'{arrow}  {_date_label(d_str)}{day_tag} {badge_str}',
+                font=(_FONT, 12, 'bold'),
+                anchor='w',
+                height=32,
+                corner_radius=6,
+                fg_color='#F1F5F9' if is_work_day else '#FEF3C7',
+                hover_color='#E2E8F0',
+                text_color=C_TEXT if is_work_day else C_WARN,
+                command=lambda d=d_str: self._toggle_date_group(d),
+            )
+            hdr_btn.pack(fill='x', pady=(4, 2))
+
+            if not is_open:
+                for entry in entries:
+                    self._all_slot_metas[entry['id']] = entry
+                continue
+
+            for entry in entries:
+                self._all_slot_metas[entry['id']] = entry
+                slot_display = (
+                    '☀️ 早报'
+                    if entry['slot'] == 'morning'
+                    else '🌙 晚报'
+                    if entry['slot'] == 'afternoon'
+                    else '📌 自定义'
+                )
+                st_text, st_color = self._slot_badge(
+                    entry['date'], entry['slot'], entry['item']
+                )
+                is_sel = entry['id'] == selected_id
+                btn = ctk.CTkButton(
+                    self._sched_scroll,
+                    text=f'  {slot_display} {entry["time"]}  ·  {st_text}',
+                    font=(_FONT, 12),
+                    anchor='w',
+                    height=32,
+                    corner_radius=6,
+                    fg_color='#DBEAFE' if is_sel else 'transparent',
+                    hover_color='#EFF6FF',
+                    text_color=C_PRIMARY if is_sel else st_color,
+                    command=lambda e=entry: self._select_slot(e),
+                )
+                btn.pack(fill='x', padx=(10, 2), pady=1)
+                self._slot_widgets[entry['id']] = btn
+
+        if selected_id and selected_id in self._all_slot_metas:
+            self._select_slot(
+                self._all_slot_metas[selected_id], reload_list=False
+            )
+
+    def _toggle_date_group(self, date_str: str) -> None:
+        if date_str in self._expanded_dates:
+            self._expanded_dates.discard(date_str)
+        else:
+            self._expanded_dates.add(date_str)
+        self._refresh_schedule_list()
+
+    def _select_next_workday_morning(self) -> None:
+        target_day = self.daemon.mail.next_mail_workday(dt.date.today())
+        target_date = target_day.isoformat()
+        self._expanded_dates.add(target_date)
+        self._refresh_schedule_list()
+        slot_id = make_slot_id(target_date, 'morning')
+        meta = self._all_slot_metas.get(slot_id)
+        if meta is not None:
+            self._select_slot(meta)
+
+    def _select_relative_morning(self, offset_days: int) -> None:
+        target_date = (
+            dt.date.today() + dt.timedelta(days=offset_days)
+        ).isoformat()
+        self._expanded_dates.add(target_date)
+        self._refresh_schedule_list()
+        slot_id = make_slot_id(target_date, 'morning')
+        meta = self._all_slot_metas.get(slot_id)
+        if meta is not None:
+            self._select_slot(meta)
+
+    def _select_slot(
+        self, meta: dict, reload_list: bool = True
+    ) -> None:
+        self._selected_slot_meta = meta
+        item = self.daemon.schedule_store.get(meta['id'])
+        self._selected_slot_item = item
+
+        label = SLOT_LABELS.get(meta['slot'], meta['slot'])
+        self._ed_title_lbl.configure(
+            text=f'{_date_label(meta["date"])} · {label} {meta["time"]}'
+        )
+        locked_sent = self.daemon.mail.is_daily_slot_sent(
+            meta['date'], meta['slot']
+        ) or (item is not None and not item.editable())
+
+        self._set_editor_state(True, meta['slot'] == 'custom')
+        self._ed_to_var.set(
+            (item.to if item else '') or meta.get('default_to', '')
+        )
+        default_subj = (
+            f'工作计划[{meta["date"]}]'
+            if meta['slot'] == 'morning'
+            else f'工作总结[{meta["date"]}]'
+            if meta['slot'] == 'afternoon'
+            else ''
+        )
+        self._ed_subject_var.set(
+            item.subject if item is not None else default_subj
+        )
+        self._ed_body.delete('1.0', 'end')
+        if item is not None:
+            self._ed_body.insert('1.0', item.body)
+
+        if locked_sent:
+            self._set_editor_state(False, False)
+            self._ed_status_lbl.configure(
+                text='🔒 已发送（每天仅限 1 次，已锁定只读）',
+                text_color=C_SUCCESS,
+            )
+        elif item is None:
+            self._ed_status_lbl.configure(
+                text='未填写 · 写完点击「保存计划」',
+                text_color=C_MUTED,
+            )
+        elif item.status == 'failed':
+            self._ed_status_lbl.configure(
+                text=f'发送失败：{item.last_error[:45]}',
+                text_color=C_DANGER,
+            )
+        else:
+            self._ed_status_lbl.configure(
+                text='✅ 待发送（到点自动发送）',
+                text_color=C_PRIMARY,
+            )
+
+        if reload_list:
+            for sid, btn in self._slot_widgets.items():
+                if sid == meta['id']:
+                    btn.configure(fg_color='#DBEAFE', text_color=C_PRIMARY)
+                else:
+                    m = self._all_slot_metas.get(sid)
+                    if m:
+                        _, col = self._slot_badge(
+                            m['date'], m['slot'], m['item']
+                        )
+                        btn.configure(fg_color='transparent', text_color=col)
+
+    def _save_schedule_slot(self) -> None:
+        meta = self._selected_slot_meta
+        if meta is None:
+            return
+        if self.daemon.mail.is_daily_slot_sent(meta['date'], meta['slot']):
+            messagebox.showwarning(
+                '禁止修改',
+                '该时段今日已发送过（写死每天仅限 1 次），不可重复发送。',
+                parent=self.root,
+            )
+            return
+
+        to_val = self._ed_to_var.get().strip()
+        subj = self._ed_subject_var.get().strip()
+        body = self._ed_body.get('1.0', 'end-1c')
+        if not body.strip():
+            messagebox.showwarning(
+                '正文为空',
+                '正文不能为空，请填写邮件内容后再保存。',
+                parent=self.root,
+            )
+            return
+
+        store = self.daemon.schedule_store
+        scheduled_at = (
+            meta['scheduled_at']
+            if meta['slot'] == 'custom'
+            else store.slot_datetime(meta['date'], meta['slot'])
+            or meta['scheduled_at']
+        )
+        saved = store.upsert(
+            ScheduledMail(
+                id=meta['id'],
+                date=meta['date'],
+                slot=meta['slot'],
+                scheduled_at=scheduled_at,
+                to=to_val,
+                subject=subj,
+                body=body,
+                status='pending',
+            )
+        )
+        self._selected_slot_item = saved
+        self.daemon.mail.wake()
+        self._refresh_schedule_list()
+        self._ed_status_lbl.configure(
+            text='💾 已保存！到点将自动发送。',
+            text_color=C_SUCCESS,
+        )
+
+    def _send_schedule_slot_now(self) -> None:
+        meta = self._selected_slot_meta
+        if meta is None:
+            return
+        if self.daemon.mail.is_daily_slot_sent(meta['date'], meta['slot']):
+            messagebox.showwarning(
+                '已拦截',
+                '该日期早报/晚报已发送过，严格禁止重复发送！',
+                parent=self.root,
+            )
+            return
+        self._save_schedule_slot()
+        item = self.daemon.schedule_store.get(meta['id'])
+        if item is None or not item.has_content():
+            return
+        if not messagebox.askyesno(
+            '确认立即发送',
+            f'确定立即发送给：\n{item.to or self.daemon.mail.snapshot_config().mail_to}\n\n'
+            f'主题：{item.subject}\n\n'
+            '发送后今日该时段将被锁定（每天仅限 1 次）。',
+            parent=self.root,
+        ):
+            return
+        self._ed_status_lbl.configure(
+            text='正在发送中，请稍候…', text_color=C_PRIMARY
+        )
+        self._ed_send_btn.configure(state='disabled')
+        cfg = self.daemon.mail.snapshot_config()
+
+        def done(ok_call: bool, res: object) -> None:
+            self._refresh_schedule_list()
+            if not ok_call:
+                messagebox.showerror('发送异常', str(res), parent=self.root)
+                return
+            sent_ok, msg = res  # type: ignore[misc]
+            if sent_ok:
+                messagebox.showinfo('发送成功', msg, parent=self.root)
+            else:
+                messagebox.showwarning('未发送', msg, parent=self.root)
+
+        self._run_async(
+            lambda: self.daemon.mail.send_scheduled_item_strict(cfg, item),
+            done,
+        )
+
+    def _clear_schedule_slot(self) -> None:
+        meta = self._selected_slot_meta
+        if meta is None:
+            return
+        if self._selected_slot_item is not None:
+            if not messagebox.askyesno(
+                '清空内容', '确定删除该时段已保存的内容吗？', parent=self.root
+            ):
+                return
+            self.daemon.schedule_store.delete(meta['id'])
+            self._selected_slot_item = None
+        self._ed_body.delete('1.0', 'end')
+        self._refresh_schedule_list()
+
+    def _delete_custom_slot(self) -> None:
+        meta = self._selected_slot_meta
+        if meta is None or meta['slot'] != 'custom':
+            return
+        if not messagebox.askyesno(
+            '删除自定义定时', '确定删除这条自定义定时邮件吗？', parent=self.root
+        ):
+            return
+        self.daemon.schedule_store.delete(meta['id'])
+        self._selected_slot_meta = None
+        self._selected_slot_item = None
+        self._refresh_schedule_list()
+        self._set_editor_state(False, False)
+
+    def _open_custom_schedule_dialog(self) -> None:
+        dlg = ctk.CTkToplevel(self.root)
+        dlg.title('新建自定义定时')
+        dlg.geometry('440x280')
+        dlg.transient(self.root)
+        dlg.grab_set()
+        dlg.configure(fg_color=C_CARD)
+
+        frame = ctk.CTkFrame(dlg, fg_color='transparent')
+        frame.pack(fill='both', expand=True, padx=20, pady=16)
+
+        tomorrow = (dt.date.today() + dt.timedelta(days=1)).isoformat()
+        d_var = tk.StringVar(value=tomorrow)
+        t_var = tk.StringVar(value='09:00')
+        to_var = tk.StringVar(
+            value=self.daemon.mail.snapshot_config().mail_to
+        )
+
+        ctk.CTkLabel(frame, text='日期 (YYYY-MM-DD)：', font=(_FONT, 12)).pack(
+            anchor='w'
+        )
+        ctk.CTkEntry(frame, textvariable=d_var, height=34).pack(
+            fill='x', pady=(2, 8)
+        )
+        ctk.CTkLabel(frame, text='时间 (HH:MM)：', font=(_FONT, 12)).pack(
+            anchor='w'
+        )
+        ctk.CTkEntry(frame, textvariable=t_var, height=34).pack(
+            fill='x', pady=(2, 8)
+        )
+        ctk.CTkLabel(frame, text='收件人：', font=(_FONT, 12)).pack(
+            anchor='w'
+        )
+        ctk.CTkEntry(frame, textvariable=to_var, height=34).pack(
+            fill='x', pady=(2, 14)
+        )
+
+        def confirm() -> None:
+            day_obj = _parse_date(d_var.get())
+            if day_obj is None or not is_valid_hhmm(t_var.get()):
+                messagebox.showerror(
+                    '格式错误',
+                    '请按 YYYY-MM-DD 与 HH:MM 格式填写日期和时间。',
+                    parent=dlg,
+                )
+                return
+            hhmm = normalize_hhmm(t_var.get())
+            d_str = day_obj.isoformat()
+            cid = self.daemon.schedule_store.new_custom_id()
+            meta = {
+                'id': cid,
+                'date': d_str,
+                'slot': 'custom',
+                'time': hhmm,
+                'scheduled_at': f'{d_str} {hhmm}',
+                'item': None,
+                'default_to': to_var.get().strip(),
+            }
+            self._expanded_dates.add(d_str)
+            dlg.destroy()
+            self._select_slot(meta, reload_list=False)
+            self._ed_body.focus_set()
+
+        btn_bar = ctk.CTkFrame(frame, fg_color='transparent')
+        btn_bar.pack(fill='x')
+        ctk.CTkButton(
+            btn_bar,
+            text='确定创建',
+            height=34,
+            fg_color=C_PRIMARY,
+            command=confirm,
+        ).pack(side='right')
+        ctk.CTkButton(
+            btn_bar,
+            text='取消',
+            height=34,
+            fg_color=C_NEUTRAL_BTN,
+            text_color=C_TEXT,
+            command=dlg.destroy,
+        ).pack(side='right', padx=(0, 8))
+
+    # ================= 3. 日报监控（傍晚 3 次精准扫描） =================
+    def _build_summary_page(self) -> None:
+        page = ctk.CTkFrame(
+            self._content_host, fg_color=C_CANVAS, corner_radius=0
+        )
+        page.grid_columnconfigure(0, weight=1)
+        page.grid_rowconfigure(2, weight=1)
+        self._pages['summary'] = page
+
+        # 顶部标题与硬锁说明
+        top = _make_card(page)
+        top.grid(row=0, column=0, sticky='ew', padx=22, pady=(16, 10))
+        ctk.CTkLabel(
+            top,
+            text='📨 晚报自动扫描（傍晚 3 次精准扫描公司草稿）',
+            font=(_FONT, 17, 'bold'),
+            text_color=C_TEXT,
+        ).pack(anchor='w', padx=18, pady=(14, 4))
+        self._sum_desc_lbl = ctk.CTkLabel(
+            top,
+            text=(
+                '🔒 优先级与防误发铁律：优先「定时计划」——若你已在定时计划中手写今日晚报，'
+                '自动扫描全部跳过、绝不覆盖；仅未手写时才在傍晚 3 个时间点各扫 1 次；'
+                '每日晚报写死仅发 1 次；3 次未扫到则右下角常驻提醒直到手动关闭。'
+            ),
+            font=(_FONT, 12),
+            text_color=C_MUTED,
+            justify='left',
+            wraplength=820,
+        )
+        self._sum_desc_lbl.pack(anchor='w', padx=18, pady=(0, 14))
+
+        # 3 次扫描步骤卡（横向 3 列）
+        steps_row = ctk.CTkFrame(page, fg_color='transparent')
+        steps_row.grid(row=1, column=0, sticky='ew', padx=22, pady=(0, 10))
+        steps_row.grid_columnconfigure((0, 1, 2), weight=1)
+        self._sum_step_cards: list[tuple[ctk.CTkLabel, ctk.CTkLabel, ctk.CTkLabel]] = []
+        for idx in range(3):
+            card = _make_card(steps_row)
+            card.grid(
+                row=0,
+                column=idx,
+                sticky='nsew',
+                padx=(0 if idx == 0 else 6, 0 if idx == 2 else 6),
+            )
+            t_lbl = ctk.CTkLabel(
+                card,
+                text=f'第 {idx + 1} 次',
+                font=(_FONT, 12, 'bold'),
+                text_color=C_MUTED,
+            )
+            t_lbl.pack(anchor='w', padx=14, pady=(12, 2))
+            time_lbl = ctk.CTkLabel(
+                card,
+                text='--:--',
+                font=(_FONT, 22, 'bold'),
+                text_color=C_TEXT,
+            )
+            time_lbl.pack(anchor='w', padx=14)
+            st_lbl = ctk.CTkLabel(
+                card,
+                text='等待中',
+                font=(_FONT, 12),
+                text_color=C_MUTED,
+                wraplength=240,
+                justify='left',
+            )
+            st_lbl.pack(anchor='w', padx=14, pady=(4, 12))
+            self._sum_step_cards.append((t_lbl, time_lbl, st_lbl))
+
+        # 预览与操作卡
+        prev_card = _make_card(page)
+        prev_card.grid(
+            row=2, column=0, sticky='nsew', padx=22, pady=(0, 18)
+        )
+        prev_card.grid_columnconfigure(0, weight=1)
+        prev_card.grid_rowconfigure(2, weight=1)
+
+        btn_row = ctk.CTkFrame(prev_card, fg_color='transparent')
+        btn_row.grid(row=0, column=0, sticky='ew', padx=16, pady=(14, 6))
+        ctk.CTkButton(
+            btn_row,
+            text='🔍 只读预览最近一封（绝不发送）',
+            font=(_FONT, 12, 'bold'),
+            height=34,
+            fg_color=C_PRIMARY,
+            hover_color=C_PRIMARY_HOVER,
+            command=self._preview_latest_summary,
+        ).pack(side='left')
+        ctk.CTkButton(
+            btn_row,
+            text='📥 拉取今日草稿到下午档（仅暂存）',
+            font=(_FONT, 12),
+            height=34,
+            fg_color='#EFF6FF',
+            hover_color='#DBEAFE',
+            text_color=C_PRIMARY,
+            command=lambda: self._manual_pull_summary(False),
+        ).pack(side='left', padx=(8, 0))
+        ctk.CTkButton(
+            btn_row,
+            text='🚀 立即扫描并发送今日日报',
+            font=(_FONT, 12),
+            height=34,
+            fg_color=C_SUCCESS,
+            hover_color='#047857',
+            command=lambda: self._manual_pull_summary(True),
+        ).pack(side='left', padx=(8, 0))
+
+        self._sum_op_status = ctk.CTkLabel(
+            prev_card,
+            text='点击上方「只读预览」可安全验证最新草稿的提取排版效果。',
+            font=(_FONT, 12),
+            text_color=C_MUTED,
+        )
+        self._sum_op_status.grid(
+            row=1, column=0, sticky='w', padx=16, pady=(0, 6)
+        )
+
+        self._sum_preview_box = ctk.CTkTextbox(
+            prev_card,
+            font=(_FONT, 12),
+            fg_color='#F8FAFC',
+            border_width=1,
+            border_color=C_BORDER,
+            corner_radius=8,
+        )
+        self._sum_preview_box.grid(
+            row=2, column=0, sticky='nsew', padx=16, pady=(0, 16)
+        )
+
+    def _refresh_summary_page(self) -> None:
+        scans = self.daemon.mail.get_today_summary_schedule()
+        color_map = {
+            'sent': C_SUCCESS,
+            'skipped': C_SUCCESS,
+            'missed': C_WARN,
+            'expired': C_MUTED,
+            'pending': C_PRIMARY,
+        }
+        for idx, info in enumerate(scans[:3]):
+            t_lbl, time_lbl, st_lbl = self._sum_step_cards[idx]
+            t_lbl.configure(text=info['label'])
+            time_lbl.configure(text=info['time'])
+            st_lbl.configure(
+                text=info['detail'],
+                text_color=color_map.get(info['status'], C_MUTED),
+            )
+
+    def _preview_latest_summary(self) -> None:
+        cfg = self.daemon.mail.snapshot_config()
+        self._sum_op_status.configure(
+            text='正在只读连接收件箱，请稍候…', text_color=C_PRIMARY
+        )
+
+        def done(ok: bool, res: object) -> None:
+            if not ok:
+                self._sum_op_status.configure(
+                    text=f'预览失败：{res}', text_color=C_DANGER
+                )
+                return
+            ex = res
+            recipient = cfg.summary_to.strip() or cfg.mail_to.strip()
+            self._sum_op_status.configure(
+                text=f'✅ 只读预览成功（未发信）：{ex.raw_subject} → {ex.target_subject}',
+                text_color=C_SUCCESS,
+            )
+            text = (
+                f'原邮件主题：{ex.raw_subject}\n'
+                f'将发出主题：{ex.target_subject}\n'
+                f'目标收件人：{recipient}\n'
+                f'{"─" * 52}\n'
+                f'{ex.body}'
+            )
+            self._sum_preview_box.configure(state='normal')
+            self._sum_preview_box.delete('1.0', 'end')
+            self._sum_preview_box.insert('1.0', text)
+            self._sum_preview_box.configure(state='disabled')
+
+        self._run_async(
+            lambda: self.daemon.mail.preview_latest_summary(cfg),
+            done,
+        )
+
+    def _manual_pull_summary(self, send_now: bool) -> None:
+        if send_now:
+            if not messagebox.askyesno(
+                '确认立即发送今日日报',
+                '将立即扫描今日草稿并直接发送给领导收件人列表。\n'
+                '（受每日仅限 1 次硬锁保护，若今日已发过会自动拦截）\n\n是否继续？',
+                parent=self.root,
+            ):
+                return
+        self._sum_op_status.configure(
+            text='正在检查收件箱中的今日草稿，请稍候…', text_color=C_PRIMARY
+        )
+
+        def done(ok: bool, res: object) -> None:
+            self._refresh_summary_page()
+            if not ok:
+                self._sum_op_status.configure(
+                    text=f'操作失败：{res}', text_color=C_DANGER
+                )
+                return
+            self._sum_op_status.configure(
+                text=str(res), text_color=C_SUCCESS
+            )
+
+        self._run_async(
+            lambda: self.daemon.mail.pull_today_summary_now(
+                send_immediately=send_now
+            ),
+            done,
+        )
+
+    # ================= 3.5 历史日报（按日期查看已发送早报/晚报） =================
+    def _build_history_page(self) -> None:
+        page = ctk.CTkFrame(
+            self._content_host, fg_color=C_CANVAS, corner_radius=0
+        )
+        page.grid_columnconfigure(0, weight=0)
+        page.grid_columnconfigure(1, weight=1)
+        page.grid_rowconfigure(1, weight=1)
+        self._pages['history'] = page
+        self._selected_history_date: Optional[str] = None
+        self._history_date_btns: dict[str, ctk.CTkButton] = {}
+
+        # 顶部两行工具卡片
+        top = _make_card(page)
+        top.grid(
+            row=0, column=0, columnspan=2, sticky='ew', padx=22, pady=(16, 10)
+        )
+        top_inner = ctk.CTkFrame(top, fg_color='transparent')
+        top_inner.pack(fill='x', padx=16, pady=10)
+
+        r1 = ctk.CTkFrame(top_inner, fg_color='transparent')
+        r1.pack(fill='x')
+        ctk.CTkLabel(
+            r1,
+            text='📚 历史日报（本地归档）',
+            font=(_FONT, 17, 'bold'),
+            text_color=C_TEXT,
+        ).pack(side='left')
+        self._hist_stats_lbl = ctk.CTkLabel(
+            r1,
+            text='',
+            font=(_FONT, 12),
+            text_color=C_MUTED,
+        )
+        self._hist_stats_lbl.pack(side='right')
+
+        r2 = ctk.CTkFrame(top_inner, fg_color='transparent')
+        r2.pack(fill='x', pady=(8, 0))
+        self._hist_search_var = tk.StringVar(value='')
+        search_box = ctk.CTkEntry(
+            r2,
+            textvariable=self._hist_search_var,
+            placeholder_text='按日期、主题或项目关键字搜索历史早报/晚报…',
+            width=320,
+            height=32,
+        )
+        search_box.pack(side='left')
+        search_box.bind('<Return>', lambda *_: self._refresh_history_page())
+
+        ctk.CTkButton(
+            r2,
+            text='搜索',
+            font=(_FONT, 12),
+            height=32,
+            width=64,
+            fg_color=C_NEUTRAL_BTN,
+            hover_color=C_NEUTRAL_HOVER,
+            text_color=C_TEXT,
+            command=self._refresh_history_page,
+        ).pack(side='left', padx=(6, 0))
+
+        self._hist_sync_status = ctk.CTkLabel(
+            r2, text='', font=(_FONT, 12), text_color=C_PRIMARY
+        )
+        self._hist_sync_status.pack(side='left', padx=(12, 0))
+
+        self._hist_sync_btn = ctk.CTkButton(
+            r2,
+            text='🔄 从邮箱「已发送」同步历史',
+            font=(_FONT, 12, 'bold'),
+            height=32,
+            fg_color=C_PRIMARY,
+            hover_color=C_PRIMARY_HOVER,
+            command=self._sync_sent_history,
+        )
+        self._hist_sync_btn.pack(side='right')
+
+        # 左侧日期列表
+        left_card = _make_card(page, width=280)
+        left_card.grid(
+            row=1, column=0, sticky='nsew', padx=(22, 10), pady=(0, 18)
+        )
+        left_card.grid_propagate(False)
+        left_card.grid_rowconfigure(1, weight=1)
+        left_card.grid_columnconfigure(0, weight=1)
+
+        ctk.CTkLabel(
+            left_card,
+            text='按日期查看（最新在前）',
+            font=(_FONT, 12, 'bold'),
+            text_color=C_MUTED,
+        ).grid(row=0, column=0, sticky='w', padx=14, pady=(12, 6))
+
+        self._hist_date_scroll = ctk.CTkScrollableFrame(
+            left_card, fg_color='transparent'
+        )
+        self._hist_date_scroll.grid(
+            row=1, column=0, sticky='nsew', padx=8, pady=(0, 10)
+        )
+
+        # 右侧上下两张卡片：当日早报 & 当日晚报
+        right_host = ctk.CTkFrame(page, fg_color='transparent')
+        right_host.grid(
+            row=1, column=1, sticky='nsew', padx=(0, 22), pady=(0, 18)
+        )
+        right_host.grid_columnconfigure(0, weight=1)
+        right_host.grid_rowconfigure((0, 1), weight=1)
+
+        # 早报卡片
+        m_card = _make_card(right_host)
+        m_card.grid(row=0, column=0, sticky='nsew', pady=(0, 8))
+        m_card.grid_columnconfigure(0, weight=1)
+        m_card.grid_rowconfigure(2, weight=1)
+
+        m_hdr = ctk.CTkFrame(m_card, fg_color='transparent')
+        m_hdr.grid(row=0, column=0, sticky='ew', padx=16, pady=(12, 2))
+        self._hist_m_title = ctk.CTkLabel(
+            m_hdr,
+            text='☀️ 早报（工作计划）',
+            font=(_FONT, 14, 'bold'),
+            text_color=C_TEXT,
+        )
+        self._hist_m_title.pack(side='left')
+        ctk.CTkButton(
+            m_hdr,
+            text='📋 复制早报',
+            font=(_FONT, 11),
+            height=26,
+            width=88,
+            fg_color=C_NEUTRAL_BTN,
+            hover_color=C_NEUTRAL_HOVER,
+            text_color=C_TEXT,
+            command=lambda: self._copy_history_text('morning'),
+        ).pack(side='right')
+
+        self._hist_m_meta = ctk.CTkLabel(
+            m_card,
+            text='请选择左侧日期',
+            font=(_FONT, 11),
+            text_color=C_MUTED,
+            anchor='w',
+        )
+        self._hist_m_meta.grid(
+            row=1, column=0, sticky='ew', padx=16, pady=(0, 6)
+        )
+        self._hist_m_body = ctk.CTkTextbox(
+            m_card,
+            font=(_FONT, 12),
+            fg_color='#F8FAFC',
+            border_width=1,
+            border_color=C_BORDER,
+            corner_radius=8,
+        )
+        self._hist_m_body.grid(
+            row=2, column=0, sticky='nsew', padx=16, pady=(0, 12)
+        )
+
+        # 晚报卡片
+        a_card = _make_card(right_host)
+        a_card.grid(row=1, column=0, sticky='nsew', pady=(4, 0))
+        a_card.grid_columnconfigure(0, weight=1)
+        a_card.grid_rowconfigure(2, weight=1)
+
+        a_hdr = ctk.CTkFrame(a_card, fg_color='transparent')
+        a_hdr.grid(row=0, column=0, sticky='ew', padx=16, pady=(12, 2))
+        self._hist_a_title = ctk.CTkLabel(
+            a_hdr,
+            text='🌙 晚报（工作总结）',
+            font=(_FONT, 14, 'bold'),
+            text_color=C_TEXT,
+        )
+        self._hist_a_title.pack(side='left')
+        ctk.CTkButton(
+            a_hdr,
+            text='📋 复制晚报',
+            font=(_FONT, 11),
+            height=26,
+            width=88,
+            fg_color=C_NEUTRAL_BTN,
+            hover_color=C_NEUTRAL_HOVER,
+            text_color=C_TEXT,
+            command=lambda: self._copy_history_text('afternoon'),
+        ).pack(side='right')
+
+        self._hist_a_meta = ctk.CTkLabel(
+            a_card,
+            text='请选择左侧日期',
+            font=(_FONT, 11),
+            text_color=C_MUTED,
+            anchor='w',
+        )
+        self._hist_a_meta.grid(
+            row=1, column=0, sticky='ew', padx=16, pady=(0, 6)
+        )
+        self._hist_a_body = ctk.CTkTextbox(
+            a_card,
+            font=(_FONT, 12),
+            fg_color='#F8FAFC',
+            border_width=1,
+            border_color=C_BORDER,
+            corner_radius=8,
+        )
+        self._hist_a_body.grid(
+            row=2, column=0, sticky='nsew', padx=16, pady=(0, 12)
+        )
+
+    def _refresh_history_page(self) -> None:
+        store = self.daemon.history_store
+        stats = store.stats()
+        sync_txt = (
+            f'上次同步：{stats["last_sync_at"]}'
+            if stats['last_sync_at']
+            else '尚未同步邮箱历史'
+        )
+        self._hist_stats_lbl.configure(
+            text=(
+                f'已归档 {stats["days"]} 天 ｜ '
+                f'早报 {stats["morning_count"]} 篇 · 晚报 {stats["afternoon_count"]} 篇 ｜ '
+                f'{sync_txt}'
+            )
+        )
+
+        kw = self._hist_search_var.get().strip().lower()
+        dates = []
+        for d_str in store.all_dates_desc():
+            m_rec, a_rec = store.get_by_date(d_str)
+            if kw:
+                hay = ' '.join(
+                    [
+                        d_str,
+                        m_rec.subject if m_rec else '',
+                        m_rec.body if m_rec else '',
+                        a_rec.subject if a_rec else '',
+                        a_rec.body if a_rec else '',
+                    ]
+                ).lower()
+                if kw not in hay:
+                    continue
+            dates.append((d_str, m_rec is not None, a_rec is not None))
+
+        for child in self._hist_date_scroll.winfo_children():
+            child.destroy()
+        self._history_date_btns.clear()
+
+        if not dates:
+            ctk.CTkLabel(
+                self._hist_date_scroll,
+                text='暂无历史记录\n请点击上方「同步邮箱已发送历史」',
+                font=(_FONT, 12),
+                text_color=C_MUTED,
+                justify='center',
+            ).pack(pady=30)
+            self._render_history_detail(None)
+            return
+
+        if (
+            self._selected_history_date is None
+            or self._selected_history_date not in [d[0] for d in dates]
+        ):
+            self._selected_history_date = dates[0][0]
+
+        for d_str, has_m, has_a in dates:
+            tags = []
+            if has_m:
+                tags.append('☀️早')
+            if has_a:
+                tags.append('🌙晚')
+            is_sel = d_str == self._selected_history_date
+            btn = ctk.CTkButton(
+                self._hist_date_scroll,
+                text=f'{_date_label(d_str)}   {" ".join(tags)}',
+                font=(_FONT, 12, 'bold' if is_sel else 'normal'),
+                anchor='w',
+                height=34,
+                corner_radius=6,
+                fg_color='#DBEAFE' if is_sel else 'transparent',
+                hover_color='#EFF6FF',
+                text_color=C_PRIMARY if is_sel else C_TEXT,
+                command=lambda d=d_str: self._select_history_date(d),
+            )
+            btn.pack(fill='x', pady=2)
+            self._history_date_btns[d_str] = btn
+
+        self._render_history_detail(self._selected_history_date)
+
+    def _select_history_date(self, date_str: str) -> None:
+        self._selected_history_date = date_str
+        for d_str, btn in self._history_date_btns.items():
+            is_sel = d_str == date_str
+            btn.configure(
+                fg_color='#DBEAFE' if is_sel else 'transparent',
+                text_color=C_PRIMARY if is_sel else C_TEXT,
+                font=(_FONT, 12, 'bold' if is_sel else 'normal'),
+            )
+        self._render_history_detail(date_str)
+
+    def _render_history_detail(self, date_str: Optional[str]) -> None:
+        if not date_str:
+            m_rec, a_rec = None, None
+        else:
+            m_rec, a_rec = self.daemon.history_store.get_by_date(date_str)
+
+        def _fill(title_lbl, meta_lbl, body_box, label_prefix, rec):
+            body_box.configure(state='normal')
+            body_box.delete('1.0', 'end')
+            if rec is None:
+                title_lbl.configure(text=f'{label_prefix}（当日无记录）')
+                meta_lbl.configure(text='—')
+                body_box.insert('1.0', '（当日未找到该类已发送记录）')
+            else:
+                src = (
+                    '本程序发出'
+                    if rec.source == 'auto'
+                    else '邮箱已发送同步'
+                )
+                title_lbl.configure(text=f'{label_prefix} · {rec.subject}')
+                meta_lbl.configure(
+                    text=f'发送时间：{rec.sent_at} ｜ 来源：{src} ｜ 收件人：{rec.to[:70]}'
+                )
+                body_box.insert('1.0', rec.body)
+            body_box.configure(state='disabled')
+
+        _fill(
+            self._hist_m_title,
+            self._hist_m_meta,
+            self._hist_m_body,
+            '☀️ 早报',
+            m_rec,
+        )
+        _fill(
+            self._hist_a_title,
+            self._hist_a_meta,
+            self._hist_a_body,
+            '🌙 晚报',
+            a_rec,
+        )
+
+    def _copy_history_text(self, kind: str) -> None:
+        if not self._selected_history_date:
+            return
+        m_rec, a_rec = self.daemon.history_store.get_by_date(
+            self._selected_history_date
+        )
+        rec = m_rec if kind == 'morning' else a_rec
+        if rec is None or not rec.body:
+            return
+        self.root.clipboard_clear()
+        self.root.clipboard_append(rec.body)
+        self._hist_sync_status.configure(
+            text='📋 已复制正文到剪贴板', text_color=C_SUCCESS
+        )
+
+    def _sync_sent_history(self) -> None:
+        self._hist_sync_btn.configure(state='disabled')
+        self._hist_sync_status.configure(
+            text='正在只读同步邮箱「已发送」中的早报/晚报，请稍候…',
+            text_color=C_PRIMARY,
+        )
+
+        def done(ok: bool, res: object) -> None:
+            self._hist_sync_btn.configure(state='normal')
+            if not ok:
+                self._hist_sync_status.configure(
+                    text=f'同步失败：{res}', text_color=C_DANGER
+                )
+                return
+            info = res  # type: ignore[assignment]
+            self._hist_sync_status.configure(
+                text=(
+                    f'✅ 同步完成：扫描 {info["scanned"]} 封，'
+                    f'识别 {info["matched"]} 篇，新增/更新 {info["saved"]} 篇'
+                ),
+                text_color=C_SUCCESS,
+            )
+            self._refresh_history_page()
+
+        self._run_async(
+            lambda: self.daemon.mail.sync_sent_reports_from_imap(),
+            done,
+        )
+
+    # ================= 4. 网卡控制 =================
+    def _build_network_page(self) -> None:
+        page = ctk.CTkScrollableFrame(
+            self._content_host, fg_color=C_CANVAS, corner_radius=0
+        )
+        page.grid_columnconfigure(0, weight=1)
+        self._pages['network'] = page
+
+        ctk.CTkLabel(
+            page,
+            text='🌐 网卡控制与单次定时',
+            font=(_FONT, 20, 'bold'),
+            text_color=C_TEXT,
+        ).grid(row=0, column=0, sticky='w', padx=22, pady=(18, 10))
+
+        # 快捷控制卡
+        ctrl_card = _make_card(page)
+        ctrl_card.grid(row=1, column=0, sticky='ew', padx=22, pady=6)
+        self._net_status_lbl = ctk.CTkLabel(
+            ctrl_card,
+            text='',
+            font=(_FONT, 14, 'bold'),
+            text_color=C_TEXT,
+        )
+        self._net_status_lbl.pack(anchor='w', padx=16, pady=(14, 4))
+        self._net_plan_lbl = ctk.CTkLabel(
+            ctrl_card,
+            text='',
+            font=(_FONT, 12),
+            text_color=C_MUTED,
+        )
+        self._net_plan_lbl.pack(anchor='w', padx=16, pady=(0, 12))
+
+        btns = ctk.CTkFrame(ctrl_card, fg_color='transparent')
+        btns.pack(fill='x', padx=16, pady=(0, 14))
+        ctk.CTkButton(
+            btns,
+            text='⚡ 立即断网',
+            height=34,
+            fg_color=C_DANGER,
+            hover_color='#B91C1C',
+            command=lambda: self._run_async(
+                self.daemon.manual_disable,
+                lambda *_: self._refresh_network_page(),
+            ),
+        ).pack(side='left', padx=(0, 8))
+        ctk.CTkButton(
+            btns,
+            text='🔌 立即开网',
+            height=34,
+            fg_color=C_SUCCESS,
+            hover_color='#047857',
+            command=lambda: self._run_async(
+                self.daemon.manual_enable,
+                lambda *_: self._refresh_network_page(),
+            ),
+        ).pack(side='left', padx=(0, 8))
+        ctk.CTkButton(
+            btns,
+            text='⏰ 推迟 30 分钟断网',
+            height=34,
+            fg_color=C_NEUTRAL_BTN,
+            hover_color=C_NEUTRAL_HOVER,
+            text_color=C_TEXT,
+            command=lambda: (
+                self.daemon.snooze(30),
+                self._refresh_network_page(),
+            ),
+        ).pack(side='left', padx=(0, 8))
+        ctk.CTkButton(
+            btns,
+            text='⏰ 推迟 1 小时',
+            height=34,
+            fg_color=C_NEUTRAL_BTN,
+            hover_color=C_NEUTRAL_HOVER,
+            text_color=C_TEXT,
+            command=lambda: (
+                self.daemon.snooze(60),
+                self._refresh_network_page(),
+            ),
+        ).pack(side='left', padx=(0, 8))
+        self._net_pause_btn = ctk.CTkButton(
+            btns,
+            text='⏸ 暂停今日断网',
+            height=34,
+            fg_color=C_WARN_BG,
+            hover_color='#FEF3C7',
+            text_color=C_WARN,
+            command=lambda: (
+                self.daemon.toggle_pause_today(),
+                self._refresh_network_page(),
+            ),
+        )
+        self._net_pause_btn.pack(side='left')
+
+        # 单次临时断网/开网
+        oneoff_card = _make_card(page)
+        oneoff_card.grid(row=2, column=0, sticky='ew', padx=22, pady=8)
+        ctk.CTkLabel(
+            oneoff_card,
+            text='🕐 单次临时定时（优先于每日计划，执行一次后自动清除）',
+            font=(_FONT, 14, 'bold'),
+            text_color=C_TEXT,
+        ).pack(anchor='w', padx=16, pady=(14, 10))
+
+        self._oo_dis_date = tk.StringVar(value=dt.date.today().isoformat())
+        self._oo_dis_time = tk.StringVar(value='21:00')
+        self._oo_en_date = tk.StringVar(
+            value=(dt.date.today() + dt.timedelta(days=1)).isoformat()
+        )
+        self._oo_en_time = tk.StringVar(value='07:30')
+
+        grid_oo = ctk.CTkFrame(oneoff_card, fg_color='transparent')
+        grid_oo.pack(fill='x', padx=16, pady=(0, 14))
+
+        ctk.CTkLabel(grid_oo, text='单次断网：', font=(_FONT, 12)).grid(
+            row=0, column=0, sticky='w', pady=4
+        )
+        ctk.CTkEntry(
+            grid_oo, textvariable=self._oo_dis_date, width=120
+        ).grid(row=0, column=1, padx=4)
+        ctk.CTkEntry(
+            grid_oo, textvariable=self._oo_dis_time, width=76
+        ).grid(row=0, column=2, padx=4)
+        ctk.CTkButton(
+            grid_oo,
+            text='设为单次断网',
+            width=110,
+            height=30,
+            fg_color=C_PRIMARY,
+            command=lambda: self._apply_oneoff('disable'),
+        ).grid(row=0, column=3, padx=8)
+
+        ctk.CTkLabel(grid_oo, text='单次开网：', font=(_FONT, 12)).grid(
+            row=1, column=0, sticky='w', pady=4
+        )
+        ctk.CTkEntry(
+            grid_oo, textvariable=self._oo_en_date, width=120
+        ).grid(row=1, column=1, padx=4)
+        ctk.CTkEntry(
+            grid_oo, textvariable=self._oo_en_time, width=76
+        ).grid(row=1, column=2, padx=4)
+        ctk.CTkButton(
+            grid_oo,
+            text='设为单次开网',
+            width=110,
+            height=30,
+            fg_color=C_SUCCESS,
+            command=lambda: self._apply_oneoff('enable'),
+        ).grid(row=1, column=3, padx=8)
+
+        ctk.CTkButton(
+            grid_oo,
+            text='🧹 清除全部单次定时',
+            width=140,
+            height=30,
+            fg_color=C_NEUTRAL_BTN,
+            hover_color=C_NEUTRAL_HOVER,
+            text_color=C_TEXT,
+            command=lambda: (
+                self.daemon.clear_oneoffs(),
+                self._refresh_network_page(),
+            ),
+        ).grid(row=0, column=4, rowspan=2, padx=(16, 0))
+
+        # 物理网卡列表
+        ad_card = _make_card(page)
+        ad_card.grid(row=3, column=0, sticky='ew', padx=22, pady=(8, 20))
+        ctk.CTkLabel(
+            ad_card,
+            text='🔌 本机物理网卡列表',
+            font=(_FONT, 14, 'bold'),
+            text_color=C_TEXT,
+        ).pack(anchor='w', padx=16, pady=(14, 8))
+        self._net_adapters_box = ctk.CTkFrame(
+            ad_card, fg_color='transparent'
+        )
+        self._net_adapters_box.pack(fill='x', padx=16, pady=(0, 14))
+
+    def _apply_oneoff(self, kind: str) -> None:
+        d_raw = (
+            self._oo_dis_date.get()
+            if kind == 'disable'
+            else self._oo_en_date.get()
+        )
+        t_raw = (
+            self._oo_dis_time.get()
+            if kind == 'disable'
+            else self._oo_en_time.get()
+        )
+        d_obj = _parse_date(d_raw)
+        if d_obj is None or not is_valid_hhmm(t_raw):
+            messagebox.showerror(
+                '格式错误',
+                '请填写正确的日期（YYYY-MM-DD）和时间（HH:MM）。',
+                parent=self.root,
+            )
+            return
+        h, m = map(int, normalize_hhmm(t_raw).split(':'))
+        target = dt.datetime(d_obj.year, d_obj.month, d_obj.day, h, m)
+        self.daemon.set_oneoff(kind, target)
+        self._refresh_network_page()
+
+    def _refresh_network_status_only(self) -> None:
+        self._net_status_lbl.configure(
+            text=self.daemon.get_status_summary()
+        )
+        self._net_plan_lbl.configure(
+            text=(
+                f'当前管理：{self.daemon.get_current_adapter_display()} ｜ '
+                f'{self.daemon.get_plan_summary()}'
+            )
+        )
+        self._net_pause_btn.configure(
+            text=(
+                '▶ 恢复今日断网'
+                if self.daemon.is_paused_today()
+                else '⏸ 暂停今日断网'
+            )
+        )
+
+    def _refresh_network_page(self) -> None:
+        self._refresh_network_status_only()
+        for child in self._net_adapters_box.winfo_children():
+            child.destroy()
+        adapters = self.daemon.get_adapters()
+        if not adapters:
+            ctk.CTkLabel(
+                self._net_adapters_box,
+                text='暂未探测到物理网卡。',
+                text_color=C_MUTED,
+            ).pack(anchor='w')
+            return
+        for ad in adapters:
+            name = str(ad.get('Name') or '')
+            status = str(ad.get('Status') or '')
+            desc = str(ad.get('InterfaceDescription') or '')
+            is_up = status.lower() == 'up'
+            row = ctk.CTkFrame(
+                self._net_adapters_box,
+                fg_color='#F8FAFC',
+                corner_radius=8,
+                border_width=1,
+                border_color=C_BORDER,
+            )
+            row.pack(fill='x', pady=4)
+            ctk.CTkLabel(
+                row,
+                text='已连接' if is_up else status,
+                font=(_FONT, 11, 'bold'),
+                fg_color=C_SUCCESS_BG if is_up else C_DANGER_BG,
+                text_color=C_SUCCESS if is_up else C_DANGER,
+                corner_radius=6,
+                width=64,
+                height=24,
+            ).pack(side='left', padx=10, pady=8)
+            ctk.CTkLabel(
+                row,
+                text=f'{name}   ({desc})',
+                font=(_FONT, 12),
+                text_color=C_TEXT,
+            ).pack(side='left', padx=6)
+
+    # ================= 5. 运行日志 =================
+    def _build_logs_page(self) -> None:
+        page = ctk.CTkFrame(
+            self._content_host, fg_color=C_CANVAS, corner_radius=0
+        )
+        page.grid_columnconfigure(0, weight=1)
+        page.grid_rowconfigure(1, weight=1)
+        self._pages['logs'] = page
+
+        top = _make_card(page)
+        top.grid(row=0, column=0, sticky='ew', padx=22, pady=(16, 10))
+        bar = ctk.CTkFrame(top, fg_color='transparent')
+        bar.pack(fill='x', padx=14, pady=10)
+        ctk.CTkLabel(
+            bar,
+            text='📋 运行日志',
+            font=(_FONT, 16, 'bold'),
+            text_color=C_TEXT,
+        ).pack(side='left', padx=(0, 12))
+
+        self._log_filter_var = tk.StringVar(value='全部')
+        ctk.CTkSegmentedButton(
+            bar,
+            values=['全部', '仅邮件与日报', '仅异常与拦截'],
+            variable=self._log_filter_var,
+            command=lambda *_: self._refresh_logs_page(),
+        ).pack(side='left')
+
+        self._log_search_var = tk.StringVar(value='')
+        search_entry = ctk.CTkEntry(
+            bar,
+            textvariable=self._log_search_var,
+            placeholder_text='搜索关键字…',
+            width=180,
+            height=30,
+        )
+        search_entry.pack(side='left', padx=10)
+        search_entry.bind('<Return>', lambda *_: self._refresh_logs_page())
+
+        ctk.CTkButton(
+            bar,
+            text='刷新',
+            width=64,
+            height=30,
+            fg_color=C_PRIMARY,
+            command=self._refresh_logs_page,
+        ).pack(side='left')
+        ctk.CTkButton(
+            bar,
+            text='用记事本打开',
+            width=102,
+            height=30,
+            fg_color=C_NEUTRAL_BTN,
+            hover_color=C_NEUTRAL_HOVER,
+            text_color=C_TEXT,
+            command=lambda: open_path(LOG_FILE),
+        ).pack(side='right')
+
+        box_card = _make_card(page)
+        box_card.grid(
+            row=1, column=0, sticky='nsew', padx=22, pady=(0, 18)
+        )
+        box_card.grid_columnconfigure(0, weight=1)
+        box_card.grid_rowconfigure(0, weight=1)
+        self._logs_text = ctk.CTkTextbox(
+            box_card,
+            font=(_MONO, 11),
+            fg_color='#F8FAFC',
+            text_color='#1E293B',
+        )
+        self._logs_text.grid(
+            row=0, column=0, sticky='nsew', padx=12, pady=12
+        )
+
+    def _read_log_tail(self, limit: int = 200) -> list[str]:
+        if not LOG_FILE.exists():
+            return ['（暂无日志记录）']
+        try:
+            lines = LOG_FILE.read_text(
+                encoding='utf-8', errors='replace'
+            ).splitlines()
+            return lines[-limit:]
+        except Exception as exc:
+            return [f'读取日志失败: {exc}']
+
+    def _refresh_logs_page(self) -> None:
+        lines = self._read_log_tail(400)
+        mode = self._log_filter_var.get()
+        kw = self._log_search_var.get().strip().lower()
+        filtered = []
+        for ln in lines:
+            if mode == '仅邮件与日报' and not any(
+                k in ln
+                for k in ('邮件', '日报', '总结', 'SMTP', 'IMAP', '防重发')
+            ):
+                continue
+            if mode == '仅异常与拦截' and not any(
+                k in ln
+                for k in ('失败', '异常', '拦截', '告警', '错误', '拒绝')
+            ):
+                continue
+            if kw and kw not in ln.lower():
+                continue
+            filtered.append(ln)
+
+        self._logs_text.configure(state='normal')
+        self._logs_text.delete('1.0', 'end')
+        self._logs_text.insert(
+            '1.0', '\n'.join(filtered) or '（无匹配日志）'
+        )
+        self._logs_text.see('end')
+        self._logs_text.configure(state='disabled')
+
+    # ================= 6. 系统设置（纯净配置页） =================
+    def _build_settings_page(self) -> None:
+        page = ctk.CTkFrame(
+            self._content_host, fg_color=C_CANVAS, corner_radius=0
+        )
+        page.grid_columnconfigure(0, weight=1)
+        page.grid_rowconfigure(1, weight=1)
+        self._pages['settings'] = page
+
+        hdr = ctk.CTkFrame(page, fg_color='transparent')
+        hdr.grid(row=0, column=0, sticky='ew', padx=22, pady=(16, 8))
+        ctk.CTkLabel(
+            hdr,
+            text='⚙️ 系统设置',
+            font=(_FONT, 20, 'bold'),
+            text_color=C_TEXT,
+        ).pack(side='left')
+        ctk.CTkLabel(
+            hdr,
+            text='所有低频参数集中在此配置，与日常工作台彻底分离',
+            font=(_FONT, 12),
+            text_color=C_MUTED,
+        ).pack(side='left', padx=(12, 0))
+
+        self._set_tabs = ctk.CTkTabview(
+            page,
+            fg_color=C_CARD,
+            segmented_button_selected_color=C_PRIMARY,
+            segmented_button_selected_hover_color=C_PRIMARY_HOVER,
+            corner_radius=12,
+            border_width=1,
+            border_color=C_BORDER,
+        )
+        self._set_tabs.grid(
+            row=1, column=0, sticky='nsew', padx=22, pady=(0, 18)
+        )
+        t_net = self._set_tabs.add('  网络定时与开机自启  ')
+        t_mail = self._set_tabs.add('  邮箱账号与收件人  ')
+        t_rule = self._set_tabs.add('  日报扫描与提醒规则  ')
+
+        # --- Tab 1: 网络与系统 ---
+        net_scroll = ctk.CTkScrollableFrame(t_net, fg_color='transparent')
+        net_scroll.pack(fill='both', expand=True, padx=10, pady=8)
+
+        self._s_adapter_var = tk.StringVar(value='auto')
+        self._s_dis_en_var = tk.BooleanVar(value=True)
+        self._s_dis_time_var = tk.StringVar(value='20:30')
+        self._s_en_en_var = tk.BooleanVar(value=True)
+        self._s_en_time_var = tk.StringVar(value='08:00')
+        self._s_warn_min_var = tk.StringVar(value='5')
+        self._s_net_skip_off_var = tk.BooleanVar(value=True)
+        self._s_autostart_var = tk.BooleanVar(value=False)
+
+        self._s_morning_var = tk.StringVar(value='08:00')
+        self._s_afternoon_var = tk.StringVar(value='18:30')
+        self._s_days_ahead_var = tk.StringVar(value='14')
+
+        f1 = ctk.CTkFrame(net_scroll, fg_color='transparent')
+        f1.pack(fill='x', pady=4)
+        ctk.CTkLabel(f1, text='管理网卡：', font=(_FONT, 12), width=110, anchor='w').grid(
+            row=0, column=0, sticky='w', pady=6
+        )
+        self._s_adapter_box = ctk.CTkComboBox(
+            f1, variable=self._s_adapter_var, values=['auto'], width=260
+        )
+        self._s_adapter_box.grid(row=0, column=1, columnspan=2, sticky='w')
+
+        ctk.CTkCheckBox(
+            f1, text='启用每日断网', variable=self._s_dis_en_var, font=(_FONT, 12)
+        ).grid(row=1, column=0, sticky='w', pady=6)
+        ctk.CTkEntry(
+            f1, textvariable=self._s_dis_time_var, width=90
+        ).grid(row=1, column=1, sticky='w')
+        ctk.CTkLabel(
+            f1, text='格式 HH:MM（如 20:30）', font=(_FONT, 11), text_color=C_MUTED
+        ).grid(row=1, column=2, sticky='w', padx=8)
+
+        ctk.CTkCheckBox(
+            f1, text='启用每日开网', variable=self._s_en_en_var, font=(_FONT, 12)
+        ).grid(row=2, column=0, sticky='w', pady=6)
+        ctk.CTkEntry(
+            f1, textvariable=self._s_en_time_var, width=90
+        ).grid(row=2, column=1, sticky='w')
+
+        ctk.CTkLabel(
+            f1, text='断网提前提醒：', font=(_FONT, 12), anchor='w'
+        ).grid(row=3, column=0, sticky='w', pady=6)
+        ctk.CTkEntry(
+            f1, textvariable=self._s_warn_min_var, width=90
+        ).grid(row=3, column=1, sticky='w')
+        ctk.CTkLabel(
+            f1, text='分钟（0 表示关闭）', font=(_FONT, 11), text_color=C_MUTED
+        ).grid(row=3, column=2, sticky='w', padx=8)
+
+        ctk.CTkLabel(
+            f1, text='早报默认时间：', font=(_FONT, 12), anchor='w'
+        ).grid(row=4, column=0, sticky='w', pady=6)
+        ctk.CTkEntry(
+            f1, textvariable=self._s_morning_var, width=90
+        ).grid(row=4, column=1, sticky='w')
+        ctk.CTkLabel(
+            f1, text='定时计划列表上午默认发送时间', font=(_FONT, 11), text_color=C_MUTED
+        ).grid(row=4, column=2, sticky='w', padx=8)
+
+        ctk.CTkLabel(
+            f1, text='列表显示天数：', font=(_FONT, 12), anchor='w'
+        ).grid(row=5, column=0, sticky='w', pady=6)
+        ctk.CTkEntry(
+            f1, textvariable=self._s_days_ahead_var, width=90
+        ).grid(row=5, column=1, sticky='w')
+        ctk.CTkLabel(
+            f1, text=f'未来 1-{MAX_DAYS_AHEAD} 天', font=(_FONT, 11), text_color=C_MUTED
+        ).grid(row=5, column=2, sticky='w', padx=8)
+
+        ctk.CTkCheckBox(
+            f1,
+            text='每日定时开关网卡跳过周末和法定节假日（含 2026–2027 调休）',
+            variable=self._s_net_skip_off_var,
+            font=(_FONT, 12, 'bold'),
+        ).grid(row=6, column=0, columnspan=3, sticky='w', pady=(10, 4))
+
+        ctk.CTkCheckBox(
+            f1,
+            text='开机自动启动 AutoNetGuard',
+            variable=self._s_autostart_var,
+            font=(_FONT, 12),
+            command=self._toggle_autostart_setting,
+        ).grid(row=7, column=0, columnspan=2, sticky='w', pady=(4, 6))
+
+        bar1 = ctk.CTkFrame(net_scroll, fg_color='transparent')
+        bar1.pack(fill='x', pady=(14, 4))
+        ctk.CTkButton(
+            bar1,
+            text='💾 保存网络与定时设置',
+            font=(_FONT, 12, 'bold'),
+            height=36,
+            fg_color=C_PRIMARY,
+            command=self._save_network_settings,
+        ).pack(side='left')
+        ctk.CTkButton(
+            bar1,
+            text='📌 创建桌面快捷方式',
+            font=(_FONT, 12),
+            height=36,
+            fg_color=C_NEUTRAL_BTN,
+            hover_color=C_NEUTRAL_HOVER,
+            text_color=C_TEXT,
+            command=self.daemon.create_shortcut,
+        ).pack(side='left', padx=10)
+
+        # --- Tab 2: 邮箱账号与收件人 ---
+        mail_scroll = ctk.CTkScrollableFrame(t_mail, fg_color='transparent')
+        mail_scroll.pack(fill='both', expand=True, padx=10, pady=8)
+        mail_scroll.grid_columnconfigure(1, weight=1)
+
+        self._m_provider = tk.StringVar(value='QQ企业邮箱')
+        self._m_smtp_en = tk.BooleanVar(value=True)
+        self._m_smtp_host = tk.StringVar(value='')
+        self._m_smtp_port = tk.StringVar(value='465')
+        self._m_smtp_sec = tk.StringVar(value='ssl')
+        self._m_imap_host = tk.StringVar(value='')
+        self._m_imap_port = tk.StringVar(value='993')
+        self._m_imap_sec = tk.StringVar(value='ssl')
+        self._m_user = tk.StringVar(value='')
+        self._m_pwd = tk.StringVar(value='')
+        self._m_from = tk.StringVar(value='')
+        self._m_to = tk.StringVar(value='')
+        self._m_test_status = tk.StringVar(value='')
+
+        ctk.CTkCheckBox(
+            mail_scroll,
+            text='启用 SMTP 发信功能',
+            variable=self._m_smtp_en,
+            font=(_FONT, 12, 'bold'),
+        ).grid(row=0, column=0, columnspan=2, sticky='w', pady=(4, 8))
+
+        def _row_entry(parent, r, label, var, width=380, show=None, hint=''):
+            ctk.CTkLabel(
+                parent, text=label, font=(_FONT, 12), width=120, anchor='w'
+            ).grid(row=r, column=0, sticky='w', pady=4)
+            box = ctk.CTkFrame(parent, fg_color='transparent')
+            box.grid(row=r, column=1, sticky='ew', pady=4)
+            ent = ctk.CTkEntry(
+                box, textvariable=var, width=width, show=show or ''
+            )
+            ent.pack(side='left')
+            if hint:
+                ctk.CTkLabel(
+                    box, text=hint, font=(_FONT, 11), text_color=C_MUTED
+                ).pack(side='left', padx=8)
+            return ent
+
+        ctk.CTkLabel(
+            mail_scroll, text='服务商预填：', font=(_FONT, 12), width=120, anchor='w'
+        ).grid(row=1, column=0, sticky='w', pady=4)
+        ctk.CTkComboBox(
+            mail_scroll,
+            variable=self._m_provider,
+            values=list(PROVIDERS.keys()),
+            width=200,
+            command=self._apply_provider_preset,
+        ).grid(row=1, column=1, sticky='w', pady=4)
+
+        _row_entry(mail_scroll, 2, 'SMTP 服务器：', self._m_smtp_host, 240, hint='端口 465 / SSL')
+        _row_entry(mail_scroll, 3, 'IMAP 服务器：', self._m_imap_host, 240, hint='端口 993 / SSL')
+        _row_entry(mail_scroll, 4, '邮箱账号：', self._m_user, 280)
+        _row_entry(
+            mail_scroll,
+            5,
+            '客户端专用密码：',
+            self._m_pwd,
+            280,
+            show='*',
+            hint='留空则保持已加密保存的密码不变',
+        )
+        _row_entry(mail_scroll, 6, '发件人显示名：', self._m_from, 280)
+        _row_entry(
+            mail_scroll,
+            7,
+            '汇报收件人：',
+            self._m_to,
+            520,
+            hint='早报/晚报默认收件人（多个用英文逗号分隔）',
+        )
+
+        test_bar = ctk.CTkFrame(mail_scroll, fg_color='transparent')
+        test_bar.grid(row=8, column=0, columnspan=2, sticky='ew', pady=(12, 4))
+        ctk.CTkButton(
+            test_bar,
+            text='💾 保存邮箱配置',
+            font=(_FONT, 12, 'bold'),
+            height=36,
+            fg_color=C_PRIMARY,
+            command=self._save_mail_settings,
+        ).pack(side='left')
+        ctk.CTkButton(
+            test_bar,
+            text='✉️ 发测试邮件给自己（不发领导）',
+            font=(_FONT, 12),
+            height=36,
+            fg_color=C_SUCCESS_BG,
+            hover_color='#D1FAE5',
+            text_color=C_SUCCESS,
+            command=self._test_smtp_safe,
+        ).pack(side='left', padx=8)
+        ctk.CTkButton(
+            test_bar,
+            text='📥 测试收件箱连接',
+            font=(_FONT, 12),
+            height=36,
+            fg_color=C_NEUTRAL_BTN,
+            hover_color=C_NEUTRAL_HOVER,
+            text_color=C_TEXT,
+            command=self._test_imap_safe,
+        ).pack(side='left')
+
+        ctk.CTkLabel(
+            mail_scroll,
+            textvariable=self._m_test_status,
+            font=(_FONT, 12),
+            text_color=C_PRIMARY,
+            wraplength=760,
+            justify='left',
+        ).grid(row=9, column=0, columnspan=2, sticky='w', pady=(6, 4))
+
+        # --- Tab 3: 日报扫描与提醒规则 ---
+        rule_scroll = ctk.CTkScrollableFrame(t_rule, fg_color='transparent')
+        rule_scroll.pack(fill='both', expand=True, padx=10, pady=8)
+        rule_scroll.grid_columnconfigure(1, weight=1)
+
+        self._r_sum_en = tk.BooleanVar(value=True)
+        self._r_scan_time = tk.StringVar(value='18:30')
+        self._r_retry_min = tk.StringVar(value='10')
+        self._r_before_dis = tk.StringVar(value='10')
+        self._r_sender = tk.StringVar(value='')
+        self._r_keyword = tk.StringVar(value='')
+        self._r_tpl = tk.StringVar(value='工作总结[{date}]')
+        self._r_exclude = tk.StringVar(value='工作思考和问题')
+        self._r_remind_time = tk.StringVar(value='16:00')
+        self._r_min_stock = tk.StringVar(value='1')
+        self._r_skip_off = tk.BooleanVar(value=True)
+        self._r_custom_off = tk.StringVar(value='')
+        self._r_custom_work = tk.StringVar(value='')
+        self._r_notify_to = tk.StringVar(value='')
+        self._r_notify_warn = tk.BooleanVar(value=False)
+        self._r_imap_cmd_en = tk.BooleanVar(value=False)
+
+        ctk.CTkCheckBox(
+            rule_scroll,
+            text='启用傍晚工作总结 3 次精准扫描（扫到即发，每日写死仅发 1 次）',
+            variable=self._r_sum_en,
+            font=(_FONT, 12, 'bold'),
+        ).grid(row=0, column=0, columnspan=2, sticky='w', pady=(4, 4))
+
+        ctk.CTkCheckBox(
+            rule_scroll,
+            text='早报/晚报自动跳过周末和法定节假日（内置 2026–2027 国务院调休）',
+            variable=self._r_skip_off,
+            font=(_FONT, 12, 'bold'),
+        ).grid(row=1, column=0, columnspan=2, sticky='w', pady=(2, 8))
+
+        _row_entry(rule_scroll, 2, '第 1 次扫描时间：', self._r_scan_time, 100, hint='默认 18:30')
+        _row_entry(rule_scroll, 3, '第 2 次间隔分钟：', self._r_retry_min, 100, hint='默认 10 分钟（即 18:40）')
+        _row_entry(rule_scroll, 4, '第 3 次断网前：', self._r_before_dis, 100, hint='默认断网前 10 分钟（如 20:20）')
+        _row_entry(rule_scroll, 5, '草稿来源发件人：', self._r_sender, 280)
+        _row_entry(rule_scroll, 6, '草稿主题关键词：', self._r_keyword, 200)
+        _row_entry(rule_scroll, 7, '发出主题模板：', self._r_tpl, 240, hint='{date} 替换为当日 YYYY-MM-DD')
+        _row_entry(rule_scroll, 8, '剔除段落关键词：', self._r_exclude, 280)
+        _row_entry(rule_scroll, 9, '下个工作日提醒：', self._r_remind_time, 100, hint='默认 16:00（周五自动检查下周一早报）')
+        _row_entry(rule_scroll, 10, '早报最低库存天数：', self._r_min_stock, 100, hint='默认 1 个工作日')
+        _row_entry(
+            rule_scroll,
+            11,
+            '自定义休假/年假：',
+            self._r_custom_off,
+            300,
+            hint='YYYY-MM-DD，多个英文逗号分隔',
+        )
+        _row_entry(
+            rule_scroll,
+            12,
+            '自定义加班/补班：',
+            self._r_custom_work,
+            300,
+            hint='YYYY-MM-DD，多个英文逗号分隔',
+        )
+        _row_entry(
+            rule_scroll,
+            13,
+            '系统告警独立邮箱：',
+            self._r_notify_to,
+            280,
+            hint='留空仅发给本人发件邮箱，与领导列表物理隔离',
+        )
+
+        ctk.CTkButton(
+            rule_scroll,
+            text='💾 保存扫描与提醒规则',
+            font=(_FONT, 12, 'bold'),
+            height=36,
+            fg_color=C_PRIMARY,
+            command=self._save_mail_settings,
+        ).grid(row=14, column=0, columnspan=2, sticky='w', pady=(14, 6))
+
+    def _apply_provider_preset(self, choice: str) -> None:
+        preset = PROVIDERS.get(choice, {})
+        if not preset:
+            return
+        self._m_smtp_host.set(preset.get('smtp_host', ''))
+        self._m_smtp_port.set(str(preset.get('smtp_port', 465)))
+        self._m_smtp_sec.set(preset.get('smtp_security', 'ssl'))
+        self._m_imap_host.set(preset.get('imap_host', ''))
+        self._m_imap_port.set(str(preset.get('imap_port', 993)))
+        self._m_imap_sec.set(preset.get('imap_security', 'ssl'))
+
+    def _load_settings_into_form(self) -> None:
+        with self.daemon._lock:
+            nc = replace(self.daemon.config)
+            adapters = [
+                str(a.get('Name') or '')
+                for a in self.daemon.physical_adapters
+                if a.get('Name')
+            ]
+        self._s_adapter_box.configure(values=['auto'] + adapters)
+        self._s_adapter_var.set(nc.adapter_name)
+        self._s_dis_en_var.set(nc.daily_disable_enabled)
+        self._s_dis_time_var.set(nc.disable_time)
+        self._s_en_en_var.set(nc.daily_enable_enabled)
+        self._s_en_time_var.set(nc.enable_time)
+        self._s_warn_min_var.set(str(nc.notify_before_minutes))
+        self._s_net_skip_off_var.set(nc.skip_holidays_and_weekends)
+        self._s_autostart_var.set(self.daemon.autostart_enabled())
+
+        ss = self.daemon.schedule_store.snapshot_settings()
+        self._s_morning_var.set(ss.morning_time)
+        self._s_afternoon_var.set(ss.afternoon_time)
+        self._s_days_ahead_var.set(str(ss.days_ahead))
+
+        mc = self.daemon.mail.snapshot_config()
+        self._m_provider.set(
+            mc.provider if mc.provider in PROVIDERS else '自定义'
+        )
+        self._m_smtp_en.set(mc.smtp_enabled)
+        self._m_smtp_host.set(mc.smtp_host)
+        self._m_smtp_port.set(str(mc.smtp_port))
+        self._m_smtp_sec.set(mc.smtp_security)
+        self._m_imap_host.set(mc.imap_host)
+        self._m_imap_port.set(str(mc.imap_port))
+        self._m_imap_sec.set(mc.imap_security)
+        self._m_user.set(mc.smtp_username)
+        self._m_pwd.set('')
+        self._m_from.set(mc.mail_from)
+        self._m_to.set(mc.mail_to)
+
+        self._r_sum_en.set(mc.summary_enabled)
+        self._r_scan_time.set(mc.summary_scan_time)
+        self._r_retry_min.set(str(mc.summary_retry_minutes))
+        self._r_before_dis.set(str(mc.summary_before_disable_minutes))
+        self._r_sender.set(mc.summary_sender)
+        self._r_keyword.set(mc.summary_subject_keyword)
+        self._r_tpl.set(mc.summary_subject_template)
+        self._r_exclude.set(mc.summary_exclude_sections)
+        self._r_remind_time.set(mc.plan_remind_time)
+        self._r_min_stock.set(str(mc.plan_min_stock_days))
+        self._r_skip_off.set(mc.skip_holidays_and_weekends)
+        self._r_custom_off.set(mc.custom_off_days)
+        self._r_custom_work.set(mc.custom_work_days)
+        self._r_notify_to.set(mc.notify_to)
+
+    def _toggle_autostart_setting(self) -> None:
+        self.daemon.toggle_autostart()
+        self._s_autostart_var.set(self.daemon.autostart_enabled())
+
+    def _save_network_settings(self) -> None:
+        if (
+            not is_valid_hhmm(self._s_dis_time_var.get())
+            or not is_valid_hhmm(self._s_en_time_var.get())
+            or not is_valid_hhmm(self._s_morning_var.get())
+        ):
+            messagebox.showerror(
+                '格式错误', '时间格式必须为 HH:MM（如 08:00、20:30）。', parent=self.root
+            )
+            return
+        self.daemon.apply_settings(
+            {
+                'adapter_name': self._s_adapter_var.get().strip() or 'auto',
+                'notify_before_minutes': max(
+                    0, min(180, _int_or(self._s_warn_min_var.get(), 5))
+                ),
+                'daily_disable_enabled': bool(self._s_dis_en_var.get()),
+                'disable_time': normalize_hhmm(self._s_dis_time_var.get()),
+                'daily_enable_enabled': bool(self._s_en_en_var.get()),
+                'enable_time': normalize_hhmm(self._s_en_time_var.get()),
+                'skip_holidays_and_weekends': bool(
+                    self._s_net_skip_off_var.get()
+                ),
+            }
+        )
+        self.daemon.schedule_store.update_settings(
+            ScheduleSettings(
+                morning_time=normalize_hhmm(self._s_morning_var.get()),
+                afternoon_time=normalize_hhmm(self._r_scan_time.get(), '18:30'),
+                days_ahead=max(
+                    1, min(MAX_DAYS_AHEAD, _int_or(self._s_days_ahead_var.get(), 14))
+                ),
+            )
+        )
+        messagebox.showinfo('已保存', '网络定时设置已生效。', parent=self.root)
+
+    def _collect_mail_config(self) -> MailConfig:
+        base = self.daemon.mail.snapshot_config()
+        return replace(
+            base,
+            provider=self._m_provider.get().strip() or '自定义',
+            smtp_enabled=bool(self._m_smtp_en.get()),
+            smtp_host=self._m_smtp_host.get().strip(),
+            smtp_port=_int_or(self._m_smtp_port.get(), 465),
+            smtp_security=self._m_smtp_sec.get() or 'ssl',
+            smtp_username=self._m_user.get().strip(),
+            mail_from=self._m_from.get().strip(),
+            mail_to=self._m_to.get().strip(),
+            notify_to=self._r_notify_to.get().strip(),
+            imap_host=self._m_imap_host.get().strip(),
+            imap_port=_int_or(self._m_imap_port.get(), 993),
+            imap_security=self._m_imap_sec.get() or 'ssl',
+            summary_enabled=bool(self._r_sum_en.get()),
+            summary_sender=self._r_sender.get().strip(),
+            summary_subject_keyword=self._r_keyword.get().strip(),
+            summary_subject_template=(
+                self._r_tpl.get().strip() or '工作总结[{date}]'
+            ),
+            summary_exclude_sections=self._r_exclude.get().strip(),
+            summary_scan_time=normalize_hhmm(
+                self._r_scan_time.get(), '18:30'
+            ),
+            summary_retry_minutes=max(
+                1, min(60, _int_or(self._r_retry_min.get(), 10))
+            ),
+            summary_before_disable_minutes=max(
+                1, min(60, _int_or(self._r_before_dis.get(), 10))
+            ),
+            plan_remind_time=normalize_hhmm(
+                self._r_remind_time.get(), '16:00'
+            ),
+            plan_min_stock_days=max(
+                1, min(14, _int_or(self._r_min_stock.get(), 1))
+            ),
+            skip_holidays_and_weekends=bool(self._r_skip_off.get()),
+            custom_off_days=self._r_custom_off.get().strip(),
+            custom_work_days=self._r_custom_work.get().strip(),
+        )
+
+    def _save_mail_settings(self) -> None:
+        if not is_valid_hhmm(self._r_scan_time.get()) or not is_valid_hhmm(
+            self._r_remind_time.get()
+        ):
+            messagebox.showerror(
+                '时间格式错误', '扫描时间与提醒时间必须为 HH:MM 格式。', parent=self.root
+            )
+            return
+        cfg = self._collect_mail_config()
+        pwd_raw = self._m_pwd.get().strip()
+        self.daemon.mail.update_config(
+            cfg, pwd_raw if pwd_raw else None, None
+        )
+        # 同步自定义休假/上班日期到网卡定时配置，填写一次两边同时生效
+        with self.daemon._lock:
+            self.daemon.config.custom_off_days = cfg.custom_off_days
+            self.daemon.config.custom_work_days = cfg.custom_work_days
+            self.daemon._save_config_locked()
+            self.daemon._menu_dirty = True
+        # 同步下午默认时间
+        ss = self.daemon.schedule_store.snapshot_settings()
+        self.daemon.schedule_store.update_settings(
+            ScheduleSettings(
+                morning_time=ss.morning_time,
+                afternoon_time=cfg.summary_scan_time,
+                days_ahead=ss.days_ahead,
+            )
+        )
+        self._m_pwd.set('')
+        messagebox.showinfo('已保存', '邮箱与扫描规则设置已立即生效。', parent=self.root)
+
+    def _test_smtp_safe(self) -> None:
+        cfg = replace(self._collect_mail_config(), smtp_enabled=True)
+        pwd = self._m_pwd.get().strip() or None
+        self._m_test_status.set('正在向本人邮箱发送测试邮件…')
+        self._run_async(
+            lambda: self.daemon.mail.send_test(cfg, pwd),
+            lambda ok, res: self._m_test_status.set(
+                f'✅ {res}' if ok else f'❌ {res}'
+            ),
+        )
+
+    def _test_imap_safe(self) -> None:
+        cfg = replace(self._collect_mail_config(), summary_enabled=True)
+        pwd = self._m_pwd.get().strip() or None
+        self._m_test_status.set('正在测试 IMAP 收件箱连接…')
+        self._run_async(
+            lambda: self.daemon.mail.test_imap(cfg, pwd),
+            lambda ok, res: self._m_test_status.set(
+                f'✅ {res}' if ok else f'❌ {res}'
+            ),
+        )
+
+
+class AppUIController:
+    """单持久 UI 线程控制器：统一管理主窗口与右下角常驻提醒弹窗。"""
+
+    def __init__(self, daemon) -> None:
+        self.daemon = daemon
+        self._queue: queue.Queue[tuple[str, object]] = queue.Queue()
+        self._thread: Optional[threading.Thread] = None
+        self._ready = threading.Event()
+        self._stop = threading.Event()
+
+    def start(self, show_on_start: bool = False) -> None:
+        if self._thread is not None and self._thread.is_alive():
+            return
+        self._thread = threading.Thread(
+            target=self._run_loop,
+            args=(show_on_start,),
+            name='ui-main',
+            daemon=True,
+        )
+        self._thread.start()
+        self._ready.wait(timeout=10)
+
+    def show_main(self, page: str = 'dashboard') -> None:
+        self.start(show_on_start=False)
+        self._queue.put(('show', page))
+
+    def push_alerts(self, alerts: list[dict]) -> None:
+        if self._stop.is_set():
+            return
+        self.start(show_on_start=False)
+        self._queue.put(('alerts', list(alerts)))
+
+    def shutdown(self) -> None:
+        self._stop.set()
+        self._queue.put(('shutdown', None))
+
+    def _run_loop(self, show_on_start: bool) -> None:
+        ctk.set_appearance_mode('light')
+        ctk.set_default_color_theme('blue')
+        root = ctk.CTk()
+        root.withdraw()
+        main_win = MainWindow(root, self.daemon)
+        popup = PersistentAlertPopup(
+            root,
+            on_action=lambda page: main_win.show(page),
+            on_dismiss=lambda key: self.daemon.mail.dismiss_alert(key),
+        )
+        self._ready.set()
+        if show_on_start:
+            main_win.show('dashboard')
+
+        def pump() -> None:
+            while True:
+                try:
+                    cmd, payload = self._queue.get_nowait()
+                except queue.Empty:
+                    break
+                if cmd == 'shutdown':
+                    popup.destroy()
+                    try:
+                        root.destroy()
+                    except Exception:
+                        pass
+                    return
+                if cmd == 'show':
+                    main_win.show(str(payload or 'dashboard'))
+                elif cmd == 'alerts':
+                    popup.update_alerts(payload or [])  # type: ignore[arg-type]
+            if not self._stop.is_set():
+                root.after(150, pump)
+
+        def refresh_tick() -> None:
+            if self._stop.is_set():
+                return
+            try:
+                main_win.periodic_tick()
+            except Exception as exc:
+                log(f'主界面刷新异常: {exc}')
+            root.after(2000, refresh_tick)
+
+        root.after(150, pump)
+        root.after(2000, refresh_tick)
+        try:
+            root.mainloop()
+        except Exception as exc:
+            log(f'UI 主循环异常: {exc}')

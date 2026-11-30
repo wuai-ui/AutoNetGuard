@@ -1,0 +1,311 @@
+"""历史日报本地归档与「已发送」邮件提取。
+
+功能：
+- 本地持久化保存已发送的早报（工作计划）与晚报（工作总结），按日期归档；
+- 支持从邮箱「已发送」文件夹（只读）提取历史早报/晚报，自动清洗签名与引用；
+- 每当本程序发送早报/晚报成功时同步实时归档。
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import json
+import os
+import re
+import threading
+from dataclasses import asdict, dataclass, replace
+from email.message import Message
+from email.utils import parsedate_to_datetime
+from pathlib import Path
+from typing import Optional
+
+from .logging_utils import log
+from .paths import REPORT_HISTORY_FILE
+from .work_summary import extract_email_body, parse_summary_date_strict
+
+_RE_PREFIX_RE = re.compile(r'(?i)^\s*(?:re|fw|fwd|回复|转发)\s*[:：]\s*')
+_SIG_SEP_RE = re.compile(r'^\s*-{4,}\s*$')
+_QUOTE_HEADER_RE = re.compile(r'^\s*[-—]{2,}\s*(?:原始邮件|Original Message)')
+
+
+@dataclass
+class HistoryRecord:
+    date: str           # YYYY-MM-DD
+    kind: str           # 'morning' | 'afternoon'
+    subject: str
+    to: str = ''
+    sent_at: str = ''   # YYYY-MM-DD HH:MM:SS
+    body: str = ''
+    source: str = 'auto'  # 'auto' | 'imap_sent'
+    message_id: str = ''
+
+    @property
+    def key(self) -> str:
+        return f'{self.date}|{self.kind}'
+
+    @classmethod
+    def from_dict(cls, raw: object) -> Optional['HistoryRecord']:
+        if not isinstance(raw, dict):
+            return None
+        date_str = str(raw.get('date') or '').strip()
+        kind = str(raw.get('kind') or '').strip()
+        if not date_str or kind not in ('morning', 'afternoon'):
+            return None
+        return cls(
+            date=date_str,
+            kind=kind,
+            subject=str(raw.get('subject') or '').strip(),
+            to=str(raw.get('to') or '').strip(),
+            sent_at=str(raw.get('sent_at') or '').strip(),
+            body=str(raw.get('body') or ''),
+            source=str(raw.get('source') or 'auto').strip(),
+            message_id=str(raw.get('message_id') or '').strip(),
+        )
+
+
+def clean_sent_report_body(raw_body: str) -> str:
+    """清洗从「已发送」提取的正文：去掉 Foxmail 签名分隔线、回复引用与多余空行。"""
+    if not raw_body:
+        return ''
+    text = (
+        raw_body.replace('\xa0', ' ')
+        .replace('\r\n', '\n')
+        .replace('\r', '\n')
+    )
+    lines: list[str] = []
+    for raw_line in text.split('\n'):
+        line = raw_line.rstrip()
+        if _SIG_SEP_RE.match(line) or _QUOTE_HEADER_RE.match(line):
+            break
+        if line.lstrip().startswith('>'):
+            break
+        lines.append(line)
+
+    # 压缩连续超过 1 个的空行，并去掉首尾空行
+    compacted: list[str] = []
+    blank_run = 0
+    for line in lines:
+        if not line.strip():
+            blank_run += 1
+            if blank_run <= 1:
+                compacted.append('')
+        else:
+            blank_run = 0
+            compacted.append(line)
+
+    while compacted and not compacted[0].strip():
+        compacted.pop(0)
+    while compacted and not compacted[-1].strip():
+        compacted.pop()
+    return '\n'.join(compacted)
+
+
+def classify_sent_report(
+    message: Message,
+) -> Optional[HistoryRecord]:
+    """判断一封「已发送」邮件是否属于早报（工作计划）或晚报（工作总结）。"""
+    subject = str(message.get('Subject', '') or '').strip()
+    if not subject:
+        return None
+    lower_subj = subject.lower()
+    if '[autonetguard]' in lower_subj or '[draft]' in lower_subj:
+        return None
+
+    has_plan = '工作计划' in subject or '早报' in subject
+    has_summary = '工作总结' in subject or '日报' in subject or '晚报' in subject
+    if not has_plan and not has_summary:
+        return None
+
+    is_reply = bool(_RE_PREFIX_RE.match(subject))
+
+    sent_dt: Optional[dt.datetime] = None
+    date_header = str(message.get('Date', '') or '').strip()
+    if date_header:
+        try:
+            parsed = parsedate_to_datetime(date_header)
+            if parsed is not None:
+                if parsed.tzinfo is not None:
+                    sent_dt = parsed.astimezone().replace(tzinfo=None)
+                else:
+                    sent_dt = parsed
+        except Exception:
+            sent_dt = None
+
+    subj_date = parse_summary_date_strict(subject)
+
+    # 分类：
+    # 1. 主题含「工作计划/早报」-> 早报 (morning)
+    # 2. 回复昨日工作总结但在中午前发送 -> 早报 (morning)，日期取实际发送日期
+    # 3. 主题含「工作总结/晚报/日报」-> 晚报 (afternoon)
+    if has_plan:
+        kind = 'morning'
+        date_str = (
+            sent_dt.date().isoformat()
+            if (is_reply and sent_dt is not None)
+            else (subj_date or (sent_dt.date().isoformat() if sent_dt else ''))
+        )
+    elif is_reply and sent_dt is not None and sent_dt.hour < 12:
+        kind = 'morning'
+        date_str = sent_dt.date().isoformat()
+    else:
+        kind = 'afternoon'
+        date_str = subj_date or (
+            sent_dt.date().isoformat() if sent_dt is not None else ''
+        )
+
+    if not date_str:
+        return None
+
+    raw_body = extract_email_body(message)
+    cleaned_body = clean_sent_report_body(raw_body)
+    if not cleaned_body.strip():
+        return None
+
+    to_str = str(message.get('To', '') or '').strip()
+    msg_id = str(message.get('Message-ID', '') or '').strip()
+    sent_at = (
+        sent_dt.strftime('%Y-%m-%d %H:%M:%S')
+        if sent_dt is not None
+        else f'{date_str} 00:00:00'
+    )
+
+    return HistoryRecord(
+        date=date_str,
+        kind=kind,
+        subject=subject,
+        to=to_str,
+        sent_at=sent_at,
+        body=cleaned_body,
+        source='imap_sent',
+        message_id=msg_id,
+    )
+
+
+class ReportHistoryStore:
+    """本地历史日报存储（线程安全，原子写入）。"""
+
+    def __init__(self, path: Path = REPORT_HISTORY_FILE) -> None:
+        self.path = Path(path)
+        self._lock = threading.RLock()
+        self.records: dict[str, HistoryRecord] = {}
+        self.last_sync_at: str = ''
+        self._load()
+
+    def _load(self) -> None:
+        if not self.path.exists():
+            return
+        try:
+            data = json.loads(self.path.read_text(encoding='utf-8'))
+        except Exception as exc:
+            log(f'读取历史日报失败: {exc}')
+            return
+        if not isinstance(data, dict):
+            return
+        self.last_sync_at = str(data.get('last_sync_at') or '').strip()
+        raw_items = data.get('records')
+        if isinstance(raw_items, list):
+            for raw in raw_items:
+                rec = HistoryRecord.from_dict(raw)
+                if rec is not None:
+                    self.records[rec.key] = rec
+
+    def save(self) -> None:
+        with self._lock:
+            ordered = sorted(
+                self.records.values(),
+                key=lambda r: (r.date, 0 if r.kind == 'morning' else 1),
+                reverse=True,
+            )
+            payload = {
+                'last_sync_at': self.last_sync_at,
+                'records': [asdict(r) for r in ordered],
+            }
+            try:
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+                temp = self.path.with_name(self.path.name + '.tmp')
+                temp.write_text(
+                    json.dumps(payload, ensure_ascii=False, indent=2),
+                    encoding='utf-8',
+                )
+                os.replace(temp, self.path)
+            except Exception as exc:
+                log(f'保存历史日报失败: {exc}')
+
+    def upsert(
+        self, record: HistoryRecord, *, prefer_existing_auto: bool = False
+    ) -> bool:
+        """写入或更新一条历史记录，返回是否实际新增/更新。"""
+        with self._lock:
+            existing = self.records.get(record.key)
+            if existing is not None:
+                if (
+                    prefer_existing_auto
+                    and existing.source == 'auto'
+                    and record.source == 'imap_sent'
+                ):
+                    return False
+                if (
+                    existing.message_id
+                    and record.message_id
+                    and existing.message_id == record.message_id
+                ):
+                    return False
+                # 同日同类型：保留时间更晚的那封
+                if (
+                    existing.sent_at
+                    and record.sent_at
+                    and record.sent_at < existing.sent_at
+                ):
+                    return False
+            self.records[record.key] = replace(record)
+            self.save()
+            return True
+
+    def mark_synced_now(self) -> str:
+        ts = dt.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+        with self._lock:
+            self.last_sync_at = ts
+            self.save()
+        return ts
+
+    def all_dates_desc(self) -> list[str]:
+        with self._lock:
+            return sorted(
+                {rec.date for rec in self.records.values()},
+                reverse=True,
+            )
+
+    def get_by_date(
+        self, date_str: str
+    ) -> tuple[Optional[HistoryRecord], Optional[HistoryRecord]]:
+        with self._lock:
+            m = self.records.get(f'{date_str}|morning')
+            a = self.records.get(f'{date_str}|afternoon')
+            return (
+                replace(m) if m is not None else None,
+                replace(a) if a is not None else None,
+            )
+
+    def stats(self) -> dict:
+        with self._lock:
+            dates = {r.date for r in self.records.values()}
+            m_cnt = sum(
+                1 for r in self.records.values() if r.kind == 'morning'
+            )
+            a_cnt = sum(
+                1 for r in self.records.values() if r.kind == 'afternoon'
+            )
+            return {
+                'days': len(dates),
+                'morning_count': m_cnt,
+                'afternoon_count': a_cnt,
+                'last_sync_at': self.last_sync_at,
+            }
+
+
+__all__ = [
+    'HistoryRecord',
+    'ReportHistoryStore',
+    'classify_sent_report',
+    'clean_sent_report_body',
+]

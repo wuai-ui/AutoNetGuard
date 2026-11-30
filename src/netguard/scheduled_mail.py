@@ -1,0 +1,390 @@
+"""定时邮件：数据模型、持久化、槽位生成与状态更新。
+
+列表按日期排序，每天默认两个槽位：
+- 上午（默认 08:00）
+- 下午（默认 18:30）
+也支持任意自定义日期时间的单次邮件。
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import json
+import os
+import threading
+import uuid
+from dataclasses import asdict, dataclass, replace
+from pathlib import Path
+from typing import Optional
+
+from .config import normalize_hhmm
+from .logging_utils import log
+from .paths import MAIL_SCHEDULE_FILE
+
+DEFAULT_MORNING = '08:00'
+DEFAULT_AFTERNOON = '18:30'
+DEFAULT_DAYS_AHEAD = 14
+MAX_DAYS_AHEAD = 60
+GRACE_HOURS = 6
+MAX_ATTEMPTS = 20
+SLOT_LABELS = {'morning': '上午', 'afternoon': '下午', 'custom': '自定义'}
+VALID_STATUS = ('pending', 'sent', 'failed', 'missed')
+TIME_FORMAT = '%Y-%m-%d %H:%M'
+
+
+def _parse_dt(value: str) -> Optional[dt.datetime]:
+    try:
+        return dt.datetime.strptime(str(value).strip(), TIME_FORMAT)
+    except (ValueError, AttributeError, TypeError):
+        return None
+
+
+def _parse_date(value: str) -> Optional[dt.date]:
+    try:
+        return dt.datetime.strptime(
+            str(value).strip(), '%Y-%m-%d'
+        ).date()
+    except (ValueError, AttributeError, TypeError):
+        return None
+
+
+def _now_text() -> str:
+    return dt.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+
+
+def make_slot_id(date_str: str, slot: str) -> str:
+    return f'{date_str}|{slot}'
+
+
+@dataclass
+class ScheduleSettings:
+    morning_time: str = DEFAULT_MORNING
+    afternoon_time: str = DEFAULT_AFTERNOON
+    days_ahead: int = DEFAULT_DAYS_AHEAD
+
+    def normalized(self) -> 'ScheduleSettings':
+        try:
+            days = int(self.days_ahead)
+        except (TypeError, ValueError):
+            days = DEFAULT_DAYS_AHEAD
+        return ScheduleSettings(
+            morning_time=normalize_hhmm(
+                self.morning_time, DEFAULT_MORNING
+            ),
+            afternoon_time=normalize_hhmm(
+                self.afternoon_time, DEFAULT_AFTERNOON
+            ),
+            days_ahead=max(1, min(MAX_DAYS_AHEAD, days)),
+        )
+
+    def time_for(self, slot: str) -> str:
+        if slot == 'morning':
+            return self.morning_time
+        if slot == 'afternoon':
+            return self.afternoon_time
+        return ''
+
+
+@dataclass
+class ScheduledMail:
+    id: str
+    date: str
+    slot: str
+    scheduled_at: str
+    to: str = ''
+    subject: str = ''
+    body: str = ''
+    status: str = 'pending'
+    sent_at: str = ''
+    attempts: int = 0
+    last_error: str = ''
+    updated_at: str = ''
+
+    def scheduled_dt(self) -> Optional[dt.datetime]:
+        return _parse_dt(self.scheduled_at)
+
+    def slot_label(self) -> str:
+        return SLOT_LABELS.get(self.slot, self.slot)
+
+    def preview(self, length: int = 40) -> str:
+        text = (self.body or self.subject or '').replace('\n', ' ').strip()
+        if len(text) > length:
+            return text[:length] + '…'
+        return text
+
+    def has_content(self) -> bool:
+        return bool(self.body.strip() or self.subject.strip())
+
+    def editable(self) -> bool:
+        return self.status in ('pending', 'failed')
+
+    @classmethod
+    def from_dict(cls, raw: object) -> Optional['ScheduledMail']:
+        if not isinstance(raw, dict):
+            return None
+        item_id = str(raw.get('id') or '').strip()
+        date_str = str(raw.get('date') or '').strip()
+        slot = str(raw.get('slot') or '').strip()
+        scheduled_at = str(raw.get('scheduled_at') or '').strip()
+        if (
+            not item_id
+            or slot not in SLOT_LABELS
+            or _parse_date(date_str) is None
+            or _parse_dt(scheduled_at) is None
+        ):
+            return None
+        status = str(raw.get('status') or 'pending').strip()
+        if status not in VALID_STATUS:
+            status = 'pending'
+        try:
+            attempts = int(raw.get('attempts') or 0)
+        except (TypeError, ValueError):
+            attempts = 0
+        return cls(
+            id=item_id,
+            date=date_str,
+            slot=slot,
+            scheduled_at=scheduled_at,
+            to=str(raw.get('to') or '').strip(),
+            subject=str(raw.get('subject') or ''),
+            body=str(raw.get('body') or ''),
+            status=status,
+            sent_at=str(raw.get('sent_at') or '').strip(),
+            attempts=attempts,
+            last_error=str(raw.get('last_error') or '').strip(),
+            updated_at=str(raw.get('updated_at') or '').strip(),
+        )
+
+
+class ScheduleStore:
+    def __init__(self, path: Path = MAIL_SCHEDULE_FILE) -> None:
+        self.path = Path(path)
+        self._lock = threading.RLock()
+        self.settings = ScheduleSettings()
+        self.items: dict[str, ScheduledMail] = {}
+        self._load()
+
+    # ---------------- 持久化 ----------------
+    def _load(self) -> None:
+        if not self.path.exists():
+            return
+        try:
+            data = json.loads(self.path.read_text(encoding='utf-8'))
+        except Exception as exc:
+            log(f'读取定时邮件失败: {exc}')
+            return
+        if not isinstance(data, dict):
+            return
+        raw_settings = data.get('settings')
+        if isinstance(raw_settings, dict):
+            self.settings = ScheduleSettings(
+                morning_time=str(
+                    raw_settings.get('morning_time')
+                    or DEFAULT_MORNING
+                ),
+                afternoon_time=str(
+                    raw_settings.get('afternoon_time')
+                    or DEFAULT_AFTERNOON
+                ),
+                days_ahead=raw_settings.get('days_ahead')
+                or DEFAULT_DAYS_AHEAD,
+            ).normalized()
+
+        raw_items = data.get('items')
+        if isinstance(raw_items, list):
+            for raw in raw_items:
+                item = ScheduledMail.from_dict(raw)
+                if item is not None:
+                    self.items[item.id] = item
+        self._prune_locked()
+
+    def _prune_locked(self) -> None:
+        cutoff = dt.date.today() - dt.timedelta(days=180)
+        for item_id, item in list(self.items.items()):
+            item_date = _parse_date(item.date)
+            if (
+                item.status in ('sent', 'missed')
+                and item_date is not None
+                and item_date < cutoff
+            ):
+                del self.items[item_id]
+
+    def save(self) -> None:
+        with self._lock:
+            data = {
+                'settings': asdict(self.settings),
+                'items': [
+                    asdict(item)
+                    for item in sorted(
+                        self.items.values(),
+                        key=lambda value: value.scheduled_at,
+                    )
+                ],
+            }
+            try:
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+                temp = self.path.with_name(self.path.name + '.tmp')
+                temp.write_text(
+                    json.dumps(data, ensure_ascii=False, indent=2),
+                    encoding='utf-8',
+                )
+                os.replace(temp, self.path)
+            except Exception as exc:
+                log(f'保存定时邮件失败: {exc}')
+
+    # ---------------- 设置 ----------------
+    def snapshot_settings(self) -> ScheduleSettings:
+        with self._lock:
+            return replace(self.settings)
+
+    def update_settings(
+        self, settings: ScheduleSettings
+    ) -> ScheduleSettings:
+        normalized = settings.normalized()
+        with self._lock:
+            self.settings = normalized
+            for item in self.items.values():
+                if (
+                    item.slot in ('morning', 'afternoon')
+                    and item.status == 'pending'
+                ):
+                    value = self._slot_datetime(
+                        item.date, item.slot
+                    )
+                    if value is not None:
+                        item.scheduled_at = value
+            self.save()
+        return normalized
+
+    def slot_datetime(self, date_str: str, slot: str) -> Optional[str]:
+        with self._lock:
+            return self._slot_datetime(date_str, slot)
+
+    def _slot_datetime(
+        self, date_str: str, slot: str
+    ) -> Optional[str]:
+        day = _parse_date(date_str)
+        time_text = self.settings.time_for(slot)
+        if day is None or not time_text:
+            return None
+        hour, minute = map(int, time_text.split(':'))
+        return dt.datetime(
+            day.year, day.month, day.day, hour, minute
+        ).strftime(TIME_FORMAT)
+
+    # ---------------- 条目 ----------------
+    def get(self, item_id: str) -> Optional[ScheduledMail]:
+        with self._lock:
+            item = self.items.get(item_id)
+            return replace(item) if item is not None else None
+
+    def all_items(self) -> list[ScheduledMail]:
+        with self._lock:
+            return [
+                replace(item)
+                for item in sorted(
+                    self.items.values(),
+                    key=lambda value: value.scheduled_at,
+                )
+            ]
+
+    def upsert(self, item: ScheduledMail) -> ScheduledMail:
+        stored = replace(item, updated_at=_now_text())
+        with self._lock:
+            self.items[stored.id] = stored
+            self.save()
+        return replace(stored)
+
+    def delete(self, item_id: str) -> None:
+        with self._lock:
+            self.items.pop(item_id, None)
+            self.save()
+
+    def due_items(self, now: dt.datetime) -> list[ScheduledMail]:
+        with self._lock:
+            due = []
+            for item in self.items.values():
+                if item.status != 'pending':
+                    continue
+                moment = item.scheduled_dt()
+                if moment is not None and moment <= now:
+                    due.append(replace(item))
+            due.sort(key=lambda value: value.scheduled_at)
+            return due
+
+    def mark_sent(self, item_id: str, sent_at: str) -> None:
+        with self._lock:
+            item = self.items.get(item_id)
+            if item is None:
+                return
+            item.status = 'sent'
+            item.sent_at = sent_at
+            item.last_error = ''
+            item.updated_at = _now_text()
+            self.save()
+
+    def mark_failed(self, item_id: str, error: str) -> None:
+        with self._lock:
+            item = self.items.get(item_id)
+            if item is None:
+                return
+            item.attempts += 1
+            item.last_error = error[:500]
+            if item.attempts >= MAX_ATTEMPTS:
+                item.status = 'failed'
+            item.updated_at = _now_text()
+            self.save()
+
+    def mark_missed(self, item_id: str, reason: str) -> None:
+        with self._lock:
+            item = self.items.get(item_id)
+            if item is None:
+                return
+            item.status = 'missed'
+            item.last_error = reason[:500]
+            item.updated_at = _now_text()
+            self.save()
+
+    def reschedule_now(self, item_id: str) -> None:
+        with self._lock:
+            item = self.items.get(item_id)
+            if item is None:
+                return
+            item.scheduled_at = dt.datetime.now().strftime(TIME_FORMAT)
+            item.status = 'pending'
+            item.attempts = 0
+            item.last_error = ''
+            item.updated_at = _now_text()
+            self.save()
+
+    # ---------------- 槽位生成 ----------------
+    def default_item(self, date_str: str, slot: str) -> ScheduledMail:
+        scheduled_at = self.slot_datetime(date_str, slot) or (
+            f'{date_str} 00:00'
+        )
+        return ScheduledMail(
+            id=make_slot_id(date_str, slot),
+            date=date_str,
+            slot=slot,
+            scheduled_at=scheduled_at,
+            status='pending',
+        )
+
+    @staticmethod
+    def new_custom_id() -> str:
+        return f'custom-{uuid.uuid4().hex}'
+
+
+__all__ = [
+    'DEFAULT_MORNING',
+    'DEFAULT_AFTERNOON',
+    'DEFAULT_DAYS_AHEAD',
+    'MAX_DAYS_AHEAD',
+    'GRACE_HOURS',
+    'MAX_ATTEMPTS',
+    'SLOT_LABELS',
+    'ScheduleSettings',
+    'ScheduledMail',
+    'ScheduleStore',
+    'make_slot_id',
+]

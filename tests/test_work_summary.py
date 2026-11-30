@@ -1,0 +1,620 @@
+"""工作总结提取、3 次精准扫描、每日限发一次硬锁、防误发、节假日跳过与历史日报全边界测试。"""
+
+from __future__ import annotations
+
+import datetime as dt
+import os
+import sys
+import tempfile
+import unittest
+from email.message import EmailMessage
+from email.utils import getaddresses
+from pathlib import Path
+from unittest.mock import patch
+
+_TMP_LOG_DIR = Path(tempfile.mkdtemp(prefix='autonetguard_summary_test_'))
+os.environ['AUTONETGUARD_LOG_FILE'] = str(_TMP_LOG_DIR / 'guard.log')
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
+
+from netguard.config import GuardConfig, RuntimeState
+from netguard.mail import (
+    MailConfig,
+    MailService,
+    build_message,
+    load_mail_state,
+    save_mail_config,
+)
+from netguard.report_history import (
+    ReportHistoryStore,
+    classify_sent_report,
+)
+from netguard.scheduled_mail import ScheduledMail, ScheduleStore
+from netguard.work_summary import (
+    ExtractedSummary,
+    compute_summary_scan_schedule,
+    extract_summary_from_message,
+    html_to_text,
+    parse_summary_date_strict,
+    strip_excluded_sections,
+    validate_summary_body,
+)
+from netguard.workdays import day_status, is_workday, next_workday
+
+
+class _DummyDaemon:
+    adapter_up = True
+
+    def __init__(self) -> None:
+        self._lock = __import__('threading').RLock()
+        self.config = GuardConfig(
+            daily_disable_enabled=True,
+            disable_time='20:30',
+            daily_enable_enabled=True,
+            enable_time='08:00',
+        )
+        self.state = RuntimeState()
+        self.notifications: list[tuple[str, str]] = []
+
+    def notify(self, title: str, message: str) -> None:
+        self.notifications.append((title, message))
+
+    def get_status_summary(self) -> str:
+        return '状态：网络正常'
+
+    def get_plan_summary(self) -> str:
+        return '下次断网：今天 20:30 ｜ 下次开网：明天 08:00'
+
+
+class TestWorkSummaryAndSafetyLocks(unittest.TestCase):
+    def test_html_to_text_and_strip_single_project(self) -> None:
+        raw_html = (
+            '项目名称：示例产品日常研发2026<br>'
+            '一、主题：<br>'
+            '&nbsp;&nbsp;&nbsp;&nbsp;1、接口自动化(8.0小时，测试中)<br>'
+            '&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;全链路接口测试已完成<br>'
+            '&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;当前正补充长链路与跨菜单脚本编写<br>'
+            '二、主题：工作思考和问题<br>'
+            '&nbsp;&nbsp;&nbsp;&nbsp;1、<br>'
+            '&nbsp;&nbsp;&nbsp;&nbsp;2、<br>'
+            '&nbsp;&nbsp;&nbsp;&nbsp;3、<br>'
+        )
+        cleaned = strip_excluded_sections(html_to_text(raw_html))
+        expected = (
+            '项目名称：示例产品日常研发2026\n'
+            '一、主题：\n'
+            '    1、接口自动化(8.0小时，测试中)\n'
+            '        全链路接口测试已完成\n'
+            '        当前正补充长链路与跨菜单脚本编写'
+        )
+        self.assertEqual(cleaned, expected)
+        ok, _ = validate_summary_body(cleaned)
+        self.assertTrue(ok)
+
+    def test_validate_rejects_garbage_html_and_empty(self) -> None:
+        self.assertFalse(validate_summary_body('')[0])
+        self.assertFalse(validate_summary_body('短')[0])
+        self.assertFalse(
+            validate_summary_body('<div>残留标签测试内容很长很长</div>')[0]
+        )
+        self.assertFalse(
+            validate_summary_body('普通一行没有项目名称也没有两行')[0]
+        )
+        only_placeholder = strip_excluded_sections(
+            '一、主题：工作思考和问题\n    1、\n    2、\n    3、\n'
+        )
+        self.assertFalse(validate_summary_body(only_placeholder)[0])
+
+    def test_strict_subject_date_rejects_missing_date(self) -> None:
+        self.assertEqual(
+            parse_summary_date_strict('[draft]工作总结[2026-11-27]'),
+            '2026-11-27',
+        )
+        self.assertIsNone(parse_summary_date_strict('工作总结（无日期）'))
+        msg = EmailMessage()
+        msg['Subject'] = '工作总结（无日期）'
+        msg['From'] = 'report-bot@example.com'
+        msg.set_content('项目名称：A\n一、主题：\n    1、任务内容超过十个字\n')
+        self.assertIsNone(
+            extract_summary_from_message(msg, strict_subject_date=True)
+        )
+
+    def test_compute_three_scan_times(self) -> None:
+        day = dt.date(2026, 11, 27)
+        slots = compute_summary_scan_schedule(
+            day,
+            first_time_hhmm='18:30',
+            retry_minutes=10,
+            disable_dt=dt.datetime(2026, 11, 27, 20, 30),
+            before_disable_minutes=10,
+        )
+        self.assertEqual(
+            [(n, t.strftime('%H:%M')) for n, t in slots],
+            [(1, '18:30'), (2, '18:40'), (3, '20:20')],
+        )
+        slots_no_dis = compute_summary_scan_schedule(
+            day,
+            first_time_hhmm='18:30',
+            retry_minutes=10,
+            disable_dt=None,
+            before_disable_minutes=10,
+        )
+        self.assertEqual(
+            [(n, t.strftime('%H:%M')) for n, t in slots_no_dis],
+            [(1, '18:30'), (2, '18:40'), (3, '18:50')],
+        )
+
+    def test_build_message_seven_chinese_recipients(self) -> None:
+        recipients = (
+            '张三<zhangsan@example.com>, '
+            '李四<lisi@example.com>, '
+            'wangwu<wangwu@example.com>, '
+            '赵六<zhaoliu@example.com>, '
+            '钱七<qianqi@example.com>, '
+            '孙八<sunba@example.com>, '
+            '周九<zhoujiu@example.com>'
+        )
+        cfg = MailConfig(
+            smtp_enabled=True,
+            smtp_username='me@example.com',
+            mail_from='测试用户 <me@example.com>',
+            mail_to=recipients,
+        )
+        message = build_message(cfg, '工作总结[2026-11-27]', '正文内容')
+        emails = [addr for _, addr in getaddresses(message.get_all('To', []))]
+        self.assertEqual(len(emails), 7)
+        self.assertEqual(emails[0], 'zhangsan@example.com')
+        self.assertEqual(emails[-1], 'zhoujiu@example.com')
+
+    def test_hard_daily_send_lock_morning_and_afternoon_once_only(self) -> None:
+        """核心红线测试：每天早报/晚报写死只能发 1 次，即使删掉 scheduled_mails.json 也绝不重发。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg_path = root / 'mail.ini'
+            state_path = root / 'mail_state.json'
+            sched_path = root / 'scheduled_mails.json'
+
+            cfg = MailConfig(
+                smtp_enabled=True,
+                smtp_host='smtp.example.com',
+                smtp_username='me@example.com',
+                mail_to='team@example.com',
+                summary_enabled=True,
+            )
+            save_mail_config(cfg, cfg_path)
+            store = ScheduleStore(sched_path)
+            daemon = _DummyDaemon()
+            service = MailService(daemon, cfg_path, state_path, store)
+
+            sent_calls: list[tuple[str, str]] = []
+
+            def fake_send_mail(c, subject, body, to=None, **kw):
+                sent_calls.append((subject, to or ''))
+
+            now_m = dt.datetime(2026, 11, 27, 8, 5)
+            morning_item = ScheduledMail(
+                id='2026-11-27|morning',
+                date='2026-11-27',
+                slot='morning',
+                scheduled_at='2026-11-27 08:00',
+                to='team@example.com',
+                subject='工作计划[2026-11-27]',
+                body='项目名称：A\n一、主题：\n    1、接口自动化测试',
+            )
+            store.upsert(morning_item)
+
+            with patch('netguard.mail.send_mail', side_effect=fake_send_mail):
+                ok1, _ = service.send_scheduled_item_strict(
+                    cfg, morning_item, now=now_m
+                )
+                self.assertTrue(ok1)
+                self.assertEqual(len(sent_calls), 1)
+
+                store.delete('2026-11-27|morning')
+                store.upsert(morning_item)
+                ok2, msg2 = service.send_scheduled_item_strict(
+                    cfg, morning_item, now=now_m
+                )
+                self.assertFalse(ok2)
+                self.assertIn('每天仅限 1 次', msg2)
+                self.assertEqual(len(sent_calls), 1)
+
+                service2 = MailService(daemon, cfg_path, state_path, store)
+                ok3, _ = service2.send_scheduled_item_strict(
+                    cfg, morning_item, now=now_m
+                )
+                self.assertFalse(ok3)
+                self.assertEqual(len(sent_calls), 1)
+
+                old_item = ScheduledMail(
+                    id='2026-11-26|morning',
+                    date='2026-11-26',
+                    slot='morning',
+                    scheduled_at='2026-11-26 08:00',
+                    to='team@example.com',
+                    subject='工作计划[2026-11-26]',
+                    body='旧内容',
+                )
+                ok_old, msg_old = service2.send_scheduled_item_strict(
+                    cfg, old_item, now=now_m
+                )
+                self.assertFalse(ok_old)
+                self.assertIn('历史日期', msg_old)
+                self.assertEqual(len(sent_calls), 1)
+
+    def test_system_notify_and_test_mail_never_sent_to_recipients(self) -> None:
+        """核心红线测试：测试邮件和断网告警强制只发给自己，绝不发给汇报收件人列表。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = MailConfig(
+                smtp_enabled=True,
+                smtp_host='smtp.example.com',
+                smtp_username='me@example.com',
+                mail_to='lead1@example.com, lead2@example.com',
+                notify_warning=True,
+            )
+            daemon = _DummyDaemon()
+            service = MailService(
+                daemon, root / 'mail.ini', root / 'mail_state.json'
+            )
+            service.update_config(cfg, 'pw', None)
+
+            captured_to: list[str] = []
+            with patch(
+                'netguard.mail.send_mail',
+                side_effect=lambda c, s, b, to=None, **kw: captured_to.append(
+                    to or ''
+                ),
+            ):
+                service.send_test(cfg)
+                self.assertEqual(captured_to[-1], 'me@example.com')
+
+            service.notify('warning', '断网预警', '即将断网')
+            self.assertEqual(
+                service.state.outbox[-1]['to'], 'me@example.com'
+            )
+
+    def test_three_scans_success_stops_remaining_and_failure_triggers_persistent_alert(
+        self,
+    ) -> None:
+        """测试傍晚 3 次精准扫描与跨夜常驻告警。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg_path = root / 'mail.ini'
+            state_path = root / 'mail_state.json'
+            sched_path = root / 'scheduled_mails.json'
+            cfg = MailConfig(
+                smtp_enabled=True,
+                smtp_host='smtp.example.com',
+                smtp_username='me@example.com',
+                mail_to='team@example.com',
+                summary_enabled=True,
+                summary_scan_time='18:30',
+                summary_retry_minutes=10,
+                summary_before_disable_minutes=10,
+            )
+            save_mail_config(cfg, cfg_path)
+            store = ScheduleStore(sched_path)
+            daemon = _DummyDaemon()
+            svc = MailService(daemon, cfg_path, state_path, store)
+
+            sample_summary = ExtractedSummary(
+                uid='200',
+                message_id='<m1@example>',
+                from_addr='report-bot@example.com',
+                raw_subject='[draft]工作总结[2026-11-27]',
+                date_str='2026-11-27',
+                target_subject='工作总结[2026-11-27]',
+                body='项目名称：测试项目\n一、主题：\n    1、完成接口自动化脚本',
+            )
+
+            fetch_calls = []
+            send_calls = []
+
+            def fake_fetch(c, day_str, imap_password=None):
+                fetch_calls.append(day_str)
+                return sample_summary if len(fetch_calls) == 2 else None
+
+            with patch.object(
+                svc, '_fetch_today_summary_from_imap', side_effect=fake_fetch
+            ), patch(
+                'netguard.mail.send_mail',
+                side_effect=lambda c, s, b, to=None, **kw: send_calls.append(s),
+            ):
+                svc._run_scheduled_summary_scans(
+                    cfg, now=dt.datetime(2026, 11, 27, 18, 0)
+                )
+                self.assertEqual(len(fetch_calls), 0)
+
+                svc._run_scheduled_summary_scans(
+                    cfg, now=dt.datetime(2026, 11, 27, 18, 31)
+                )
+                self.assertEqual(len(fetch_calls), 1)
+                self.assertEqual(len(send_calls), 0)
+
+                svc._run_scheduled_summary_scans(
+                    cfg, now=dt.datetime(2026, 11, 27, 18, 35)
+                )
+                self.assertEqual(len(fetch_calls), 1)
+
+                svc._run_scheduled_summary_scans(
+                    cfg, now=dt.datetime(2026, 11, 27, 18, 41)
+                )
+                self.assertEqual(len(fetch_calls), 2)
+                self.assertEqual(len(send_calls), 1)
+                self.assertTrue(
+                    svc.is_daily_slot_sent('2026-11-27', 'afternoon')
+                )
+
+                svc._run_scheduled_summary_scans(
+                    cfg, now=dt.datetime(2026, 11, 27, 20, 21)
+                )
+                self.assertEqual(len(fetch_calls), 2)
+                self.assertEqual(len(send_calls), 1)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg_path = root / 'mail.ini'
+            state_path = root / 'mail_state.json'
+            sched_path = root / 'scheduled_mails.json'
+            cfg = MailConfig(
+                smtp_enabled=True,
+                smtp_username='me@example.com',
+                mail_to='team@example.com',
+                summary_enabled=True,
+                summary_scan_time='18:30',
+                summary_retry_minutes=10,
+                summary_before_disable_minutes=10,
+                plan_remind_time='16:00',
+            )
+            save_mail_config(cfg, cfg_path)
+            store = ScheduleStore(sched_path)
+            daemon = _DummyDaemon()
+            svc = MailService(daemon, cfg_path, state_path, store)
+
+            with patch.object(
+                svc, '_fetch_today_summary_from_imap', return_value=None
+            ):
+                svc._run_scheduled_summary_scans(
+                    cfg, now=dt.datetime(2026, 11, 27, 18, 31)
+                )
+                svc._run_scheduled_summary_scans(
+                    cfg, now=dt.datetime(2026, 11, 27, 18, 41)
+                )
+                self.assertEqual(svc.state.unresolved_missed_report_date, '')
+                svc._run_scheduled_summary_scans(
+                    cfg, now=dt.datetime(2026, 11, 27, 20, 21)
+                )
+                self.assertEqual(
+                    svc.state.unresolved_missed_report_date, '2026-11-27'
+                )
+
+            reloaded_state = load_mail_state(state_path)
+            self.assertEqual(
+                reloaded_state.unresolved_missed_report_date, '2026-11-27'
+            )
+            self.assertEqual(
+                svc.get_active_alerts(
+                    now=dt.datetime(2026, 11, 28, 8, 20)
+                ),
+                [],
+            )
+
+            alerts_next_workday = svc.get_active_alerts(
+                now=dt.datetime(2026, 11, 30, 8, 20)
+            )
+            titles = [a['title'] for a in alerts_next_workday]
+            self.assertIn('昨晚未发送日报', titles)
+            self.assertIn('今日早上工作计划未发送', titles)
+
+            alerts_afternoon = svc.get_active_alerts(
+                now=dt.datetime(2026, 11, 30, 16, 5)
+            )
+            self.assertIn(
+                '未编写明日工作计划',
+                [a['title'] for a in alerts_afternoon],
+            )
+
+            svc.dismiss_alert('missed_report')
+            self.assertEqual(svc.state.unresolved_missed_report_date, '')
+            after_dismiss = svc.get_active_alerts(
+                now=dt.datetime(2026, 11, 30, 8, 20)
+            )
+            self.assertNotIn(
+                '昨晚未发送日报', [a['title'] for a in after_dismiss]
+            )
+
+    def test_skip_weekends_holidays_and_respect_makeup_workdays(self) -> None:
+        """测试周末、2026/2027 法定节假日、国务院调休上班、自定义年假与周五提前查周一。"""
+        self.assertTrue(is_workday(dt.date(2026, 11, 27)))
+        self.assertFalse(is_workday(dt.date(2026, 11, 28)))
+        self.assertFalse(is_workday(dt.date(2026, 11, 29)))
+        self.assertEqual(
+            next_workday(dt.date(2026, 11, 27)), dt.date(2026, 11, 30)
+        )
+        self.assertEqual(day_status(dt.date(2027, 1, 1)), (False, '元旦'))
+        self.assertEqual(
+            next_workday(dt.date(2026, 12, 31)), dt.date(2027, 1, 4)
+        )
+        self.assertEqual(
+            day_status(dt.date(2027, 1, 31)), (True, '春节调休上班')
+        )
+        self.assertEqual(
+            day_status(dt.date(2026, 11, 30), custom_off='2026-11-30'),
+            (False, '自定义休假'),
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg_path = root / 'mail.ini'
+            state_path = root / 'mail_state.json'
+            sched_path = root / 'scheduled_mails.json'
+            cfg = MailConfig(
+                smtp_enabled=True,
+                smtp_username='me@example.com',
+                mail_to='team@example.com',
+                summary_enabled=True,
+                skip_holidays_and_weekends=True,
+                plan_remind_time='16:00',
+            )
+            save_mail_config(cfg, cfg_path)
+            store = ScheduleStore(sched_path)
+            svc = MailService(_DummyDaemon(), cfg_path, state_path, store)
+
+            sat_item = ScheduledMail(
+                id='2026-11-28|morning',
+                date='2026-11-28',
+                slot='morning',
+                scheduled_at='2026-11-28 08:00',
+                to='team@example.com',
+                subject='工作计划[2026-11-28]',
+                body='测试内容',
+            )
+            store.upsert(sat_item)
+            sent_calls = []
+            with patch(
+                'netguard.mail.send_mail',
+                side_effect=lambda *a, **kw: sent_calls.append(a),
+            ):
+                ok_sat, reason = svc.send_scheduled_item_strict(
+                    cfg, sat_item, now=dt.datetime(2026, 11, 28, 8, 5)
+                )
+                self.assertFalse(ok_sat)
+                self.assertIn('周末', reason)
+                self.assertEqual(len(sent_calls), 0)
+
+            with patch.object(
+                svc, '_fetch_today_summary_from_imap'
+            ) as mock_fetch:
+                svc._run_scheduled_summary_scans(
+                    cfg, now=dt.datetime(2026, 11, 28, 18, 31)
+                )
+                mock_fetch.assert_not_called()
+
+            fri_alerts = svc.get_active_alerts(
+                now=dt.datetime(2026, 11, 27, 16, 5)
+            )
+            plan_alert = [
+                a for a in fri_alerts if a['key'] == 'plan_stock_low'
+            ][0]
+            self.assertEqual(plan_alert['title'], '未编写下个工作日计划')
+            self.assertIn('2026-11-30', plan_alert['message'])
+
+    def test_manual_scheduled_afternoon_overrides_auto_scan_and_archives_history(
+        self,
+    ) -> None:
+        """核心优先级测试：定时计划已手写当日晚报时，傍晚 3 次自动扫描必须跳过且绝不覆盖。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg_path = root / 'mail.ini'
+            state_path = root / 'mail_state.json'
+            sched_path = root / 'scheduled_mails.json'
+            hist_path = root / 'report_history.json'
+
+            cfg = MailConfig(
+                smtp_enabled=True,
+                smtp_username='me@example.com',
+                mail_to='team@example.com',
+                summary_enabled=True,
+                summary_scan_time='18:30',
+            )
+            save_mail_config(cfg, cfg_path)
+            store = ScheduleStore(sched_path)
+            hist = ReportHistoryStore(hist_path)
+            svc = MailService(
+                _DummyDaemon(), cfg_path, state_path, store, history_store=hist
+            )
+
+            manual_evening = ScheduledMail(
+                id='2026-11-30|afternoon',
+                date='2026-11-30',
+                slot='afternoon',
+                scheduled_at='2026-11-30 18:30',
+                to='team@example.com',
+                subject='工作总结[2026-11-30]',
+                body='项目名称：手写项目\n一、主题：\n    1、提前手写的晚报内容',
+                status='pending',
+            )
+            store.upsert(manual_evening)
+            self.assertTrue(svc.has_manual_scheduled_afternoon('2026-11-30'))
+
+            with patch.object(
+                svc, '_fetch_today_summary_from_imap'
+            ) as mock_fetch:
+                for hh, mm in ((18, 31), (18, 41), (20, 21)):
+                    svc._run_scheduled_summary_scans(
+                        cfg, now=dt.datetime(2026, 11, 30, hh, mm)
+                    )
+                mock_fetch.assert_not_called()
+
+            schedule_cards = svc.get_today_summary_schedule(
+                now=dt.datetime(2026, 11, 30, 18, 0)
+            )
+            self.assertEqual(schedule_cards[0]['status'], 'skipped')
+            self.assertIn('定时计划已填写', schedule_cards[0]['detail'])
+
+            sent_bodies = []
+            with patch(
+                'netguard.mail.send_mail',
+                side_effect=lambda c, s, b, to=None, **kw: sent_bodies.append(b),
+            ):
+                ok, _ = svc.send_scheduled_item_strict(
+                    cfg, manual_evening, now=dt.datetime(2026, 11, 30, 18, 30)
+                )
+                self.assertTrue(ok)
+                self.assertIn('提前手写的晚报内容', sent_bodies[0])
+
+            m_rec, a_rec = hist.get_by_date('2026-11-30')
+            self.assertIsNone(m_rec)
+            self.assertIsNotNone(a_rec)
+            assert a_rec is not None
+            self.assertEqual(a_rec.source, 'auto')
+            self.assertIn('提前手写的晚报内容', a_rec.body)
+
+    def test_classify_and_clean_sent_reports(self) -> None:
+        """测试从「已发送」识别早报/晚报、清洗签名与引用，并过滤测试邮件。"""
+        m_test = EmailMessage()
+        m_test['Subject'] = '[AutoNetGuard] 测试邮件'
+        m_test.set_content('hello')
+        self.assertIsNone(classify_sent_report(m_test))
+
+        m_plan = EmailMessage()
+        m_plan['Subject'] = '工作计划[2026-11-26]'
+        m_plan['Date'] = 'Thu, 26 Nov 2026 08:20:17 +0800'
+        m_plan['To'] = 'team@example.com'
+        m_plan.set_content(
+            '继续推进接口自动化开发\n\n\n--------------\nme@example.com\n'
+        )
+        r_plan = classify_sent_report(m_plan)
+        self.assertIsNotNone(r_plan)
+        assert r_plan is not None
+        self.assertEqual(r_plan.date, '2026-11-26')
+        self.assertEqual(r_plan.kind, 'morning')
+        self.assertEqual(r_plan.body, '继续推进接口自动化开发')
+
+        m_re = EmailMessage()
+        m_re['Subject'] = 'Re: 工作总结[2026-11-26]'
+        m_re['Date'] = 'Fri, 27 Nov 2026 08:16:54 +0800'
+        m_re.set_content(
+            '补充接口脚本编写\n\n>工作总结[2026-11-26]\n>旧内容'
+        )
+        r_re = classify_sent_report(m_re)
+        self.assertIsNotNone(r_re)
+        assert r_re is not None
+        self.assertEqual(r_re.date, '2026-11-27')
+        self.assertEqual(r_re.kind, 'morning')
+        self.assertEqual(r_re.body, '补充接口脚本编写')
+
+        m_sum = EmailMessage()
+        m_sum['Subject'] = '工作总结[2026-11-26]'
+        m_sum['Date'] = 'Thu, 26 Nov 2026 17:52:36 +0800'
+        m_sum.set_content('项目名称：示例项目\n一、主题：\n    1、完成任务')
+        r_sum = classify_sent_report(m_sum)
+        self.assertIsNotNone(r_sum)
+        assert r_sum is not None
+        self.assertEqual(r_sum.date, '2026-11-26')
+        self.assertEqual(r_sum.kind, 'afternoon')
+
+
+if __name__ == '__main__':
+    unittest.main(verbosity=2)

@@ -4,3 +4,10 @@ build/
 dist/
 *.spec
 .venv/
+guard.log
+state.json
+mail.ini
+mail_state.json
+scheduled_mails.json
+report_history.json
+*.tmp

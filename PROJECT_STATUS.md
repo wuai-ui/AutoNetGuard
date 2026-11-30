@@ -1,0 +1,236 @@
+# AutoNetGuard 开发交接文档与全过程复盘
+
+> 最后更新：2026-11-30  
+> 当前版本：`2.2.0`  
+> 源码仓库：`D:\AutoNetGuard`（GitHub：`zfstorm/AutoNetGuard`）  
+> 运行形态：Windows 现代化多页面托盘应用（CustomTkinter + pystray），管理员权限，单实例  
+> 隐私声明：本文档与源码仓库**不包含任何真实邮箱账号、授权码、同事名单或个人日报内容**；真实运行配置仅保存在本机运行目录并已全部纳入 `.gitignore`。
+
+---
+
+## 1. 项目演进与最终形态
+
+AutoNetGuard 最初只是一个「每晚定时禁用网卡」的单文件小脚本，经过多轮实战打磨，已演进为一套**融合「智能网卡定时守护 + 早报定时排期 + 傍晚晚报自动提取发送 + 历史日报归档 + 中国节假日调休跳过」的 Windows 桌面效率工具**：
+
+- **网络守护**：每日精确到分钟自动断网/开网、单次临时定时、休眠/关机补执行、同一时刻多动作「最晚动作优先」、断网前预警、开机自启。
+- **定时计划（优先级最高）**：按未来工作日排序的早报/晚报提前写信系统；若已手写某天晚报，自动跳过当晚扫描、绝不覆盖。
+- **晚报自动扫描（精准 3 次）**：白天 0 轮询，仅在傍晚 `18:30`、`18:40`（+10 分钟）、`断网前 10 分钟`（动态联动）各只读扫描 1 次收件箱，提取公司工时系统草稿并自动发送；3 次未扫到则触发右下角常驻不自动消失弹窗（跨夜持久化至下个工作日）。
+- **历史日报本地归档**：自动收集本程序发出的早/晚报，并支持只读同步当前登录邮箱「已发送」文件夹，按日期倒序查看、关键字搜索与一键复制。
+- **中国法定节假日与调休离线日历**：内置 2026–2027 年国务院全部法定放假日与调休补班日 + 自定义年假/加班日，同时作用于**定时开关网卡**与**早报/晚报/提醒**。
+- **现代 7 页桌面主界面**：业务页面与低频设置页彻底分离，单持久 UI 线程零卡顿，关闭最小化到托盘 0ms 瞬开。
+
+---
+
+## 2. 对话全过程：遇到的问题、根因、解决方案与开发思路
+
+本节完整复盘本轮从「卡在企业邮箱登录」到「v2.2.0 正式上线」过程中遇到的每一个真实问题与关键工程决策，供后续维护者直接复用避坑。
+
+### 问题 1：企业邮箱微信扫码绑定后 SMTP 报 `535`、IMAP 报 `service is not open`
+- **现象**：用户公司采用腾讯企业邮（收费版），日常通过微信扫码登录网页和 Foxmail；使用入职初始密码测试 SMTP 返回 `535 authentication failed`，IMAP 返回 `service is not open, password is incorrect`。
+- **排查与根因**：
+  1. 网页端「设置 → 客户端设置」中 IMAP/SMTP 服务虽已开启，但「信任计算机」只控制网页免扫码，与第三方客户端协议鉴权无关；
+  2. 初始密码已失效或不符合企业安全登录策略，腾讯企业邮绑定微信后的标准第三方鉴权方式是开启「安全登录」并生成 **16 位客户端专用密码**。
+- **解决方案**：
+  - 引导用户在「设置 → 账户安全」开启「安全登录」并生成 16 位客户端专用密码；
+  - 程序使用 Windows DPAPI（`win32crypt.CryptProtectData`）加密存储在本地 `mail.ini`，仅当前 Windows 用户可解密，并支持一键自测连通。
+
+### 问题 2：工时系统草稿邮件无 `text/plain`，且正文缩进、项目数量与剔除段序号均动态变化
+- **现象**：只读抓取收件箱真实草稿发现，邮件结构为 `multipart/mixed -> multipart/related -> text/html`（根本没有纯文本部分），换行全靠 `<br>`，4 格/8 格层级缩进全靠 `&nbsp;`，且末尾占位段「`X、主题：工作思考和问题`」的序号会随项目数动态变成 `二、`、`三、`、`四、`。
+- **开发思路与解决方案**（[work_summary.py](src/netguard/work_summary.py)）：
+  - 实现 `html_to_text()`：按 `<br>`/`</p>`/`</div>` 精准换行，`html.unescape()` 后将 `\xa0` 转为普通空格，只 `rstrip()` 行尾，**完整保留 4 格/8 格视觉缩进**；
+  - 实现 `strip_excluded_sections()`：用正则匹配任意中文/阿拉伯数字序号的 `主题：工作思考和问题` 起始行，状态机跳过其下 `1、`、`2、`、`3、` 及空行直到下一个顶级标题或文末。
+
+### 问题 3：历史发信主题核对——发现早报与晚报的真实主题规律
+- **排查发现**：只读核对邮箱「已发送（`Sent Messages`）」发现，用户平时早上发的是 `工作计划[YYYY-MM-DD]`，傍晚收到 `[draft]工作总结[YYYY-MM-DD]` 后实际发出的是 `工作总结[YYYY-MM-DD]`。
+- **决策**：默认发出模板设为 `工作总结[{date}]`（早报默认 `工作计划[{date}]`），同时在设置页开放模板输入框，随时可自定义修改，避免发出错误主题。
+
+### 问题 4：收件人均为领导——「零容忍误发」防线设计
+- **核心诉求**：逻辑漏洞绝对不允许，宁可漏发弹红框提醒，绝不允许重复发送、错发测试邮件、错发断网告警、发空邮件或 HTML 垃圾。
+- **5 道代码级硬防线**（[mail.py](src/netguard/mail.py)、[work_summary.py](src/netguard/work_summary.py)）：
+  1. **每日早/晚报限发 1 次硬锁（写死）**：在 `mail_state.json` 独立持久化 `morning_sent_dates` / `afternoon_sent_dates`，配合 `_send_lock` + `_in_flight_slots` 内存互斥锁。即便删掉 `scheduled_mails.json`、重启程序或手动点「立即发送」，同一天物理上不可能发出第二封；
+  2. **系统通知/测试邮件与汇报收件人物理隔离**：早期版本 `notify()` 和 `send_test()` 直接使用 `mail_to`，一旦 `mail_to` 改为领导群就有极大误发风险。现已强行隔离：`send_test()` 只发给本人 `smtp_username`，断网/开网告警只发给独立 `notify_to`（默认回退本人邮箱），绝不触碰领导列表；
+  3. **仅认当日严格日期草稿**：`parse_summary_date_strict()` 强制要求原主题含 `YYYY-MM-DD` 且严格等于今天，无日期或历史日期一律跳过；早晚报默认槽位禁止跨天补发昨天邮件；
+  4. **正文质量硬校验**：`validate_summary_body()` 校验长度 ≥ 10 非空字符、无残留 HTML 标签/`&nbsp;`、具备行首 `项目名称：`/`主题：` 结构或 ≥ 2 行正文；不合格直接拦截并告警；
+  5. **多收件人中文显示名规范编码**：`_format_addresses()` 用 `getaddresses` + `email.headerregistry.Address` 构造标准 `To` 头，兼容逗号/中文逗号/分号分隔的多位中文姓名收件人。
+
+### 问题 5：全天 2 分钟轮询浪费资源且易被限频 → 重构为「傍晚精准 3 次扫描 + 右下角常驻提醒」
+- **思路转变**：工时系统只在傍晚发草稿，白天无休止连接 IMAP 既耗资源又增加限频风险。
+- **解决方案**：
+  - 改为纯函数 `compute_summary_scan_schedule()` 计算每天仅 3 个扫描点：`18:30`、`18:40`（+10 分钟）、`当晚断网前 10 分钟`（动态读取当日实际/单次断网时间，如 19:30 断网则自动联动为 `19:20`）；
+  - 任一次扫到并发送成功后，当天剩余扫描全部跳过；
+  - 3 次均未收到 → 持久化 `unresolved_missed_report_date` 并触发右下角**不手动关闭绝不自动消失**的常驻弹窗（[alerts.py](src/netguard/alerts.py)），当晚未关则下个工作日开机继续提醒「昨晚未发送日报」；
+  - 同步实现「提前一天（默认 16:00）检查下个工作日早报库存」与「今日早上计划超过 15 分钟未发」两类常驻弹窗。
+
+### 问题 6：定时计划与晚报自动扫描的命名歧义及优先级冲突
+- **现象**：初版将菜单命名为「定时计划（早报）」却同时展示上午/下午两个时段，容易产生“早报有两个”的困惑；且若用户提前在定时计划手写了当日晚报，18:30 自动扫描有覆盖用户手写内容的风险。
+- **解决方案**：
+  - 菜单明确正名为 **「📅 定时计划」**（子项清晰标注 `☀️ 早报 08:00` / `🌙 晚报 18:30`）和 **「📨 晚报自动扫描」**；
+  - 写死优先级 **`定时计划 > 晚报自动扫描`**：通过 `has_manual_scheduled_afternoon()` 检查，只要定时计划中已手写当日晚报，傍晚 3 次自动扫描直接跳过（0 次 IMAP 请求、绝不覆盖）。
+
+### 问题 7：需要跳过周末和法定节假日（涵盖网卡定时 + 早晚报 + 提醒）
+- **开发思路**：依赖外部节假日 API 会受断网影响，而 `chinese_calendar` 未安装且跨年易过时。
+- **解决方案**（[workdays.py](src/netguard/workdays.py)）：
+  - 构建纯离线日历模块，内置 **2026–2027 年国务院办公厅全部法定放假日与调休补班日**，并支持用户自定义年假/休假与加班日（填写一次同时作用于网卡和早晚报）；
+  - **早晚报与提醒**：周末/节假日跳过发送、0 次扫描、全天静默；周五 16:00 自动向前检查**下个工作日（周一）**的计划；早报连续库存仅统计工作日；定时计划默认勾选「仅看工作日」；
+  - **网卡定时**（[scheduler.py](src/netguard/scheduler.py)）：周末/节假日跳过每日断网/开网及预警，下次计划自动跳到下个工作日；手动设置的单次临时定时依然生效。
+
+### 问题 8：需要收集历史已发送早报/晚报并在本地按日期查看
+- **方案设计**（[report_history.py](src/netguard/report_history.py)）：
+  - 本程序发送成功实时写入 `report_history.json`；
+  - 新增 `sync_sent_reports_from_imap()` 只读扫描邮箱「已发送」（自动识别 `"Sent Messages"` / `\Sent`），智能区分早报（`工作计划` 及早上回复的 `Re: 工作总结`）与晚报（`工作总结`），过滤测试邮件与草稿，自动裁切 Foxmail 大片签名（`--------------`）与 `>` 引用块；
+  - 左侧新增 **「📚 历史日报」** 菜单，按日期倒序展示每天的早报与晚报，支持关键字搜索与一键复制。
+
+### 问题 9：原生 `ttk` 散装弹窗丑陋割裂 → 重做现代多页面 UI 与性能优化
+- **技术选型权衡**：本机同时安装了 `PySide6` 与 `customtkinter`。权衡后选择 `customtkinter 5.2.2`：
+  - 打包 `--onefile` exe 体积保持在 ~33MB（PySide6 会暴涨至 120MB+ 且冷启动慢）；
+  - 单持久 UI 线程（`AppUIController`）维护唯一 `CTk` 主窗口 + `PersistentAlertPopup`，窗口关闭仅 `withdraw()` 隐藏到托盘，再次打开 0ms 瞬开，后台隐藏时 0% UI 轮询开销；所有网络/网卡耗时操作异步执行，界面零卡顿；
+  - 业务工作台（总览 / 定时计划 / 晚报扫描 / 历史日报 / 网卡控制 / 日志）与低频设置页彻底解耦。
+
+### 问题 10：打包、进程保活与 DPI 排版踩坑
+- **PyInstaller 打包 `customtkinter`**：必须携带 `--collect-data customtkinter`，否则运行期缺失主题 JSON；
+- **终端子进程 Job Object 回收**：在脚本中使用普通 `Start-Process` 启动后台 exe 时，命令会话结束会连带终止子进程树；改用 `Invoke-CimMethod Win32_Process Create` 启动，可稳定常驻在用户交互会话（`SessionId=1`）；
+- **高 DPI 排版裁切**：定时计划页顶部按钮和编辑区底部提示在窄屏/125% DPI 下发生截断，重构为上下两行工具栏 + 正文标题行右侧精简提示后彻底解决；
+- **UTF-8 BOM 与多行日志**：配置读取统一 `utf-8-sig`，日志每行强制带时间戳并自动保留最近 30 天。
+
+---
+
+## 3. 系统架构与目录结构
+
+```mermaid
+flowchart TD
+    Tray[TrayApp 托盘图标/快捷菜单] --> Daemon[NetGuardDaemon 核心守护]
+    UI[AppUIController 单持久UI线程] <--> Daemon
+    UI --> MainWin[MainWindow 7页现代工作台]
+    UI --> Alert[PersistentAlertPopup 右下角常驻提醒]
+    Daemon --> Sched[scheduler.py 网卡调度纯函数]
+    Daemon --> Workdays[workdays.py 2026-2027节假日与调休]
+    Daemon --> Adapters[adapters.py PowerShell物理网卡]
+    Daemon --> Mail[MailService 邮件服务]
+    Mail --> Lock[每日早晚报限发1次硬锁]
+    Mail --> Store[ScheduleStore 定时计划]
+    Mail --> Summary[work_summary.py HTML解析/质量校验/3次扫描]
+    Mail --> History[ReportHistoryStore 本地历史日报归档]
+    Mail --> Workdays
+```
+
+### 仓库目录树
+
+```text
+D:\AutoNetGuard\
+├─ AutoNetGuard.exe              # 最新打包单文件 exe（含 customtkinter 资源）
+├─ config.ini                    # 网卡配置模板（不要用它覆盖运行目录配置）
+├─ README.md                     # GitHub 项目介绍文档
+├─ PROJECT_STATUS.md             # 本开发交接与复盘文档
+├─ .gitignore                    # 已排除 mail.ini / state.json / report_history.json / guard.log 等
+├─ assets\
+│  └─ AutoNetGuard.ico           # 应用/窗口图标
+├─ src\
+│  ├─ auto_net_guard.py          # 程序入口、--check 自检、--show 立即打开主界面
+│  └─ netguard\
+│     ├─ __init__.py             # 版本号（2.2.0）、APP_NAME
+│     ├─ paths.py                # 数据文件与日志路径统一管理
+│     ├─ logging_utils.py        # 每行时间戳日志、30 天自动滚动裁剪
+│     ├─ config.py               # GuardConfig / RuntimeState 读写与迁移
+│     ├─ workdays.py             # 中国 2026-2027 节假日/调休离线日历
+│     ├─ scheduler.py            # 网卡调度纯函数（含周末与节假日跳过）
+│     ├─ adapters.py             # UTF-8 PowerShell 物理网卡探测与启停
+│     ├─ daemon.py               # 核心守护进程
+│     ├─ mail.py                 # SMTP/IMAP、DPAPI、每日限发1次硬锁、3次扫描、已发送同步
+│     ├─ work_summary.py         # 草稿 HTML 解析、段落剔除、质量校验、3次时间计算
+│     ├─ scheduled_mail.py       # 定时计划数据模型与 JSON 持久化
+│     ├─ report_history.py       # 历史日报归档与「已发送」清洗分类
+│     ├─ alerts.py               # 右下角常驻不自动关闭提醒弹窗
+│     ├─ main_window.py          # CustomTkinter 7 页现代主界面与单持久 UI 线程
+│     ├─ tray.py                 # 精简托盘菜单（双击直开主界面）
+│     ├─ winutil.py              # 管理员提权、单实例互斥体、开机自启、快捷方式
+│     ├─ dialogs.py              # 旧版轻量弹窗兼容模块
+│     ├─ mail_dialog.py          # 旧版邮件设置弹窗兼容模块
+│     └─ schedule_dialog.py      # 旧版定时邮件弹窗兼容模块
+├─ tests\
+│  ├─ test_scheduler.py          # 23 个网卡调度、BOM、日志、节假日测试
+│  ├─ test_mail.py               # 17 个 DPAPI、队列、命令、本地假 SMTP 测试
+│  ├─ test_scheduled_mail.py     # 7 个定时存储与发送状态流测试
+│  ├─ test_work_summary.py       # 11 个硬锁、3次扫描、优先级、节假日、历史清洗测试
+│  ├─ smoke_main_window.py       # 7 页面主界面与右下角常驻弹窗冒烟测试
+│  └─ smoke_*.py                 # 守护进程/托盘/日志保留等冒烟测试
+└─ tools\
+   ├─ make_icon.py               # 生成 ico
+   ├─ analyze_log.py             # 日志顺序与异常分析
+   ├─ normalize_log.py           # 历史无时间戳续行修复
+   └─ trim_log.py                # 按天裁剪日志
+```
+
+---
+
+## 4. 运行目录数据文件契约
+
+实际部署目录（例如 `D:\ACE\AutoNetGuard`）下自动维护以下本地文件，**升级部署时切勿覆盖，且严禁提交至 Git**：
+
+| 文件 | 作用 |
+| --- | --- |
+| `config.ini` | 网卡选择、每日断网/开网时间、单次定时、节假日开关与自定义休假/加班 |
+| `state.json` | 网卡今日执行状态、暂停状态、由助手停用的网卡列表 |
+| `mail.ini` | SMTP/IMAP 服务器、账号、DPAPI 加密授权码、汇报收件人、3 次扫描与提醒规则 |
+| `mail_state.json` | **每日早/晚报已发日期硬锁账本**、3 次扫描进度、未关闭的跨夜日报告警、待发队列 |
+| `scheduled_mails.json` | 未来排期中已填写的早报/晚报与自定义定时邮件 |
+| `report_history.json` | 本地归档的历史早报与晚报（含自动发送 + 邮箱「已发送」同步） |
+| `guard.log` | 运行日志（每行带时间戳，自动保留最近 30 天） |
+
+---
+
+## 5. 测试、打包与部署命令速查
+
+### 5.1 全量自动化测试（58 个单元测试 + 冒烟 + 自检）
+
+```powershell
+python tests/test_work_summary.py
+python tests/test_scheduler.py
+python tests/test_mail.py
+python tests/test_scheduled_mail.py
+python tests/smoke_main_window.py
+python src/auto_net_guard.py --check
+```
+
+### 5.2 打包单文件 exe（必须包含 `--collect-data customtkinter`）
+
+```powershell
+python -m PyInstaller --noconfirm --clean --onefile --windowed `
+  --name AutoNetGuard `
+  --icon assets/AutoNetGuard.ico `
+  --collect-data customtkinter `
+  --hidden-import pystray._win32 `
+  --hidden-import PIL._tkinter_finder `
+  --hidden-import win32crypt `
+  src/auto_net_guard.py
+
+Copy-Item -Force dist\AutoNetGuard.exe AutoNetGuard.exe
+.\AutoNetGuard.exe --check
+```
+
+### 5.3 热更新部署到运行目录（保留全部运行配置与历史数据）
+
+```powershell
+# 1. 停止旧进程
+Get-Process -Name AutoNetGuard -ErrorAction SilentlyContinue |
+  Where-Object { $_.Path -eq 'D:\ACE\AutoNetGuard\AutoNetGuard.exe' } |
+  ForEach-Object { Stop-Process -Id $_.Id -Force }
+
+# 2. 仅覆盖程序与源码（绝不覆盖 *.ini / *.json / *.log）
+Copy-Item -Force 'D:\AutoNetGuard\AutoNetGuard.exe' 'D:\ACE\AutoNetGuard\AutoNetGuard.exe'
+Copy-Item -Force 'D:\AutoNetGuard\src\auto_net_guard.py' 'D:\ACE\AutoNetGuard\src\auto_net_guard.py'
+Copy-Item -Recurse -Force 'D:\AutoNetGuard\src\netguard' 'D:\ACE\AutoNetGuard\src\'
+
+# 3. 独立交互会话启动（加 --show 可立即展示主界面）
+Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{
+  CommandLine = '"D:\ACE\AutoNetGuard\AutoNetGuard.exe" --show'
+  CurrentDirectory = 'D:\ACE\AutoNetGuard'
+}
+```
+
+---
+
+## 6. 后续可扩展方向与安全提醒
+
+1. **节假日历年维护**：2028 年国务院节假日公布后，在 [workdays.py](src/netguard/workdays.py) 的 `CN_HOLIDAYS` 与 `CN_WORKDAYS_OVERRIDE` 中追加当年日期即可（也可临时通过设置页的自定义休假/加班字段覆盖）。
+2. **定时邮件正文加密**：目前授权码已通过 Windows DPAPI 加密，`scheduled_mails.json` 与 `report_history.json` 为本机明文 JSON，如对本地静态加密有要求可复用 `protect_secret` 扩展。
+3. **凭证轮换习惯**：客户端专用密码支持随时在网页邮箱重新生成与撤销，如曾在任意沟通工具中传输过，建议及时轮换并在主界面 **「⚙️ 系统设置 → 邮箱账号与收件人」** 更新。
