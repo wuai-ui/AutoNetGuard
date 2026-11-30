@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import datetime as dt
 import queue
+import re
 import threading
 import tkinter as tk
 from dataclasses import replace
@@ -39,11 +40,16 @@ from .scheduled_mail import (
     ScheduleSettings,
     make_slot_id,
 )
+from .work_summary import parse_summary_date_strict
 from .winutil import open_path
 
 _FONT = 'Microsoft YaHei UI'
 _MONO = 'Consolas'
 _WEEKDAYS = '一二三四五六日'
+
+# 历史日报：分页大小与每日自动刷新时间（早报 08:00 发出后刷新一次列表）
+_HISTORY_PAGE_SIZE = 20
+_HISTORY_AUTO_REFRESH_HOUR = 8
 
 # 现代浅色商务配色（Slate + Blue + Emerald + Amber + Rose）
 C_SIDEBAR = '#0F172A'
@@ -332,6 +338,8 @@ class MainWindow:
             self._refresh_dashboard(only_if_changed=True)
         elif self.current_page == 'summary':
             self._refresh_summary_page()
+        elif self.current_page == 'history':
+            self._maybe_auto_refresh_history()
         elif self.current_page == 'network':
             self._refresh_network_status_only()
 
@@ -1719,7 +1727,11 @@ class MainWindow:
         self._history_date_btns: dict[str, ctk.CTkButton] = {}
         self._history_checked_dates: set[str] = set()
         self._history_check_vars: dict[str, tk.BooleanVar] = {}
-        self._history_visible_dates: list[str] = []
+        self._history_filtered_items: list[tuple[str, bool, bool]] = []
+        self._history_page_index = 0
+        self._history_dirty = True
+        self._history_last_refresh_at = ''
+        self._history_last_auto_refresh_date: Optional[dt.date] = None
 
         # 顶部三行紧凑工具卡片（统计 / 搜索与同步 / 快捷勾选与导出）
         top = _make_card(page)
@@ -1767,7 +1779,7 @@ class MainWindow:
             height=30,
         )
         search_box.pack(side='left')
-        search_box.bind('<Return>', lambda *_: self._refresh_history_page())
+        search_box.bind('<Return>', lambda *_: self._search_history())
 
         ctk.CTkButton(
             r2,
@@ -1778,7 +1790,7 @@ class MainWindow:
             fg_color=C_NEUTRAL_BTN,
             hover_color=C_NEUTRAL_HOVER,
             text_color=C_TEXT,
-            command=self._refresh_history_page,
+            command=self._search_history,
         ).pack(side='left', padx=(6, 0))
 
         self._hist_sync_status = ctk.CTkLabel(
@@ -1856,19 +1868,67 @@ class MainWindow:
         left_card.grid_rowconfigure(1, weight=1)
         left_card.grid_columnconfigure(0, weight=1)
 
+        left_head = ctk.CTkFrame(left_card, fg_color='transparent')
+        left_head.grid(row=0, column=0, sticky='ew', padx=14, pady=(12, 6))
         ctk.CTkLabel(
-            left_card,
-            text='按日期查看 / 勾选导出（最新在前）',
+            left_head,
+            text='按日期查看（最新在前）',
             font=(_FONT, 12, 'bold'),
             text_color=C_MUTED,
-        ).grid(row=0, column=0, sticky='w', padx=14, pady=(12, 6))
+        ).pack(side='left')
+        ctk.CTkButton(
+            left_head,
+            text='🔄 刷新',
+            font=(_FONT, 11),
+            width=62,
+            height=24,
+            fg_color=C_NEUTRAL_BTN,
+            hover_color=C_NEUTRAL_HOVER,
+            text_color=C_TEXT,
+            command=self._manual_refresh_history,
+        ).pack(side='right')
 
         self._hist_date_scroll = ctk.CTkScrollableFrame(
             left_card, fg_color='transparent'
         )
         self._hist_date_scroll.grid(
-            row=1, column=0, sticky='nsew', padx=8, pady=(0, 10)
+            row=1, column=0, sticky='nsew', padx=8, pady=(0, 6)
         )
+
+        # 分页栏（只渲染当前页，避免一次创建上百个控件）
+        pager = ctk.CTkFrame(left_card, fg_color='transparent')
+        pager.grid(row=2, column=0, sticky='ew', padx=10, pady=(0, 10))
+        self._hist_prev_btn = ctk.CTkButton(
+            pager,
+            text='‹ 上一页',
+            font=(_FONT, 11),
+            height=26,
+            width=66,
+            fg_color=C_NEUTRAL_BTN,
+            hover_color=C_NEUTRAL_HOVER,
+            text_color=C_TEXT,
+            command=lambda: self._goto_history_page(-1),
+        )
+        self._hist_prev_btn.pack(side='left')
+        self._hist_next_btn = ctk.CTkButton(
+            pager,
+            text='下一页 ›',
+            font=(_FONT, 11),
+            height=26,
+            width=66,
+            fg_color=C_NEUTRAL_BTN,
+            hover_color=C_NEUTRAL_HOVER,
+            text_color=C_TEXT,
+            command=lambda: self._goto_history_page(1),
+        )
+        self._hist_next_btn.pack(side='right')
+        self._hist_page_lbl = ctk.CTkLabel(
+            pager,
+            text='第 1 / 1 页 · 共 0 天',
+            font=(_FONT, 11),
+            text_color=C_MUTED,
+        )
+        self._hist_page_lbl.pack(side='left', fill='x', expand=True)
 
         # 右侧上下两张卡片：当日早报 & 当日晚报
         right_host = ctk.CTkFrame(page, fg_color='transparent')
@@ -1976,7 +2036,66 @@ class MainWindow:
             row=2, column=0, sticky='nsew', padx=16, pady=(0, 12)
         )
 
-    def _refresh_history_page(self) -> None:
+    def _search_history(self) -> None:
+        """按关键字重新查询（仅手动搜索时触发）。"""
+        self._history_page_index = 0
+        self._refresh_history_page(force=True)
+        self._hist_sync_status.configure(
+            text=(
+                f'🔎 已重新查询（{self._history_last_refresh_at}）'
+                if self._history_filtered_items
+                else '未找到匹配的历史日报'
+            ),
+            text_color=C_SUCCESS if self._history_filtered_items else C_MUTED,
+        )
+
+    def _manual_refresh_history(self) -> None:
+        """手动刷新按钮：强制重新查询并重绘当前页。"""
+        self._refresh_history_page(force=True)
+        self._hist_sync_status.configure(
+            text=f'🔄 列表已刷新（{self._history_last_refresh_at}）',
+            text_color=C_SUCCESS,
+        )
+
+    def _history_auto_ready(self, now: dt.datetime) -> bool:
+        """08:00 是早报发送时间，08:00–08:05 先等当日早报归档，避免刷新抢跑。"""
+        if now.hour < _HISTORY_AUTO_REFRESH_HOUR:
+            return False
+        if now.hour > _HISTORY_AUTO_REFRESH_HOUR or now.minute >= 5:
+            return True
+        m_rec, _ = self.daemon.history_store.get_by_date(
+            now.date().isoformat()
+        )
+        return m_rec is not None
+
+    def _maybe_auto_refresh_history(self) -> None:
+        """每日 08:00 后自动刷新一次（早报 08:00 发出后归档入列表）。"""
+        now = dt.datetime.now()
+        if self._history_last_auto_refresh_date == now.date():
+            return
+        if not self._history_auto_ready(now):
+            return
+        self._history_last_auto_refresh_date = now.date()
+        self._refresh_history_page(force=True)
+
+    def _refresh_history_page(self, force: bool = False) -> None:
+        """按需加载历史日报列表。
+
+        - 首次进入、手动刷新、同步完成、每日 08:00 后首次进入时才真正查询；
+        - 其余切换页面操作直接复用已渲染结果，不重复查询/重绘。
+        """
+        now = dt.datetime.now()
+        auto_due = (
+            self._history_last_auto_refresh_date != now.date()
+            and self._history_auto_ready(now)
+        )
+        if not force and not self._history_dirty and not auto_due:
+            return
+        self._history_dirty = False
+        if auto_due:
+            self._history_last_auto_refresh_date = now.date()
+        self._history_last_refresh_at = now.strftime('%H:%M:%S')
+
         store = self.daemon.history_store
         stats = store.stats()
         sync_txt = (
@@ -1988,12 +2107,12 @@ class MainWindow:
             text=(
                 f'已归档 {stats["days"]} 天 ｜ '
                 f'早报 {stats["morning_count"]} 篇 · 晚报 {stats["afternoon_count"]} 篇 ｜ '
-                f'{sync_txt}'
+                f'{sync_txt} ｜ 列表刷新：{self._history_last_refresh_at}'
             )
         )
 
         kw = self._hist_search_var.get().strip().lower()
-        dates = []
+        items: list[tuple[str, bool, bool]] = []
         for d_str in store.all_dates_desc():
             m_rec, a_rec = store.get_by_date(d_str)
             if kw:
@@ -2008,17 +2127,50 @@ class MainWindow:
                 ).lower()
                 if kw not in hay:
                     continue
-            dates.append((d_str, m_rec is not None, a_rec is not None))
+            items.append((d_str, m_rec is not None, a_rec is not None))
 
+        self._history_filtered_items = items
+        valid_set = {item[0] for item in items}
+        self._history_checked_dates &= valid_set
+        self._render_history_list()
+
+    def _goto_history_page(self, delta: int) -> None:
+        """翻页（直接使用已缓存的查询结果，不重新查库）。"""
+        self._history_page_index += delta
+        self._render_history_list()
+
+    def _render_history_list(self) -> None:
+        items = self._history_filtered_items
         for child in self._hist_date_scroll.winfo_children():
             child.destroy()
         self._history_date_btns.clear()
         self._history_check_vars.clear()
-        self._history_visible_dates = [d[0] for d in dates]
-        valid_set = set(self._history_visible_dates)
-        self._history_checked_dates &= valid_set
 
-        if not dates:
+        total = len(items)
+        total_pages = max(
+            1, (total + _HISTORY_PAGE_SIZE - 1) // _HISTORY_PAGE_SIZE
+        )
+        self._history_page_index = max(
+            0, min(self._history_page_index, total_pages - 1)
+        )
+        self._hist_prev_btn.configure(
+            state='normal' if self._history_page_index > 0 else 'disabled'
+        )
+        self._hist_next_btn.configure(
+            state=(
+                'normal'
+                if self._history_page_index < total_pages - 1
+                else 'disabled'
+            )
+        )
+        self._hist_page_lbl.configure(
+            text=(
+                f'第 {self._history_page_index + 1} / {total_pages} 页 · '
+                f'共 {total} 天'
+            )
+        )
+
+        if not items:
             ctk.CTkLabel(
                 self._hist_date_scroll,
                 text='暂无历史记录\n请点击上方「同步邮箱已发送全部历史」',
@@ -2026,17 +2178,19 @@ class MainWindow:
                 text_color=C_MUTED,
                 justify='center',
             ).pack(pady=30)
+            self._selected_history_date = None
             self._update_checked_count_label()
             self._render_history_detail(None)
             return
 
-        if (
-            self._selected_history_date is None
-            or self._selected_history_date not in valid_set
-        ):
-            self._selected_history_date = dates[0][0]
+        start = self._history_page_index * _HISTORY_PAGE_SIZE
+        page_items = items[start:start + _HISTORY_PAGE_SIZE]
+        page_dates = {item[0] for item in page_items}
 
-        for d_str, has_m, has_a in dates:
+        if self._selected_history_date not in page_dates:
+            self._selected_history_date = page_items[0][0]
+
+        for d_str, has_m, has_a in page_items:
             tags = []
             if has_m:
                 tags.append('☀️早')
@@ -2103,10 +2257,12 @@ class MainWindow:
         matched = set(
             self.daemon.history_store.filter_dates_by_range(range_key)
         )
-        visible_matched = [
-            d for d in self._history_visible_dates if d in matched
-        ]
-        self._history_checked_dates = set(visible_matched)
+        # 范围勾选作用于当前查询结果的全部页，而不仅是当前可见页
+        self._history_checked_dates = {
+            item[0]
+            for item in self._history_filtered_items
+            if item[0] in matched
+        }
         for d_str, var in self._history_check_vars.items():
             var.set(d_str in self._history_checked_dates)
         self._update_checked_count_label()
@@ -2191,9 +2347,23 @@ class MainWindow:
                     if rec.source == 'auto'
                     else '邮箱已发送同步'
                 )
+                note = ''
+                if rec.source == 'imap_sent' and not re.match(
+                    r'(?i)^\s*(?:re|fw|fwd|回复|转发)\s*[:：]',
+                    rec.subject,
+                ):
+                    subj_date = parse_summary_date_strict(rec.subject)
+                    if subj_date and subj_date != rec.date:
+                        note = (
+                            f' ｜ ⚠ 已按正文日期 {rec.date} 归档'
+                            f'（主题日期 {subj_date}）'
+                        )
                 title_lbl.configure(text=f'{label_prefix} · {rec.subject}')
                 meta_lbl.configure(
-                    text=f'发送时间：{rec.sent_at} ｜ 来源：{src} ｜ 收件人：{rec.to[:70]}'
+                    text=(
+                        f'发送时间：{rec.sent_at} ｜ 来源：{src}{note} ｜ '
+                        f'收件人：{rec.to[:70]}'
+                    )
                 )
                 body_box.insert('1.0', rec.body)
             body_box.configure(state='disabled')
@@ -2250,7 +2420,8 @@ class MainWindow:
                 ),
                 text_color=C_SUCCESS,
             )
-            self._refresh_history_page()
+            self._history_page_index = 0
+            self._refresh_history_page(force=True)
 
         self._run_async(
             lambda: self.daemon.mail.sync_sent_reports_from_imap(),

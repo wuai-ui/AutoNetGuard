@@ -26,6 +26,7 @@ from .work_summary import extract_email_body, parse_summary_date_strict
 _RE_PREFIX_RE = re.compile(r'(?i)^\s*(?:re|fw|fwd|回复|转发)\s*[:：]\s*')
 _SIG_SEP_RE = re.compile(r'^\s*-{4,}\s*$')
 _QUOTE_HEADER_RE = re.compile(r'^\s*[-—]{2,}\s*(?:原始邮件|Original Message)')
+_BODY_DATE_SCAN_LINES = 3
 
 
 @dataclass
@@ -100,6 +101,28 @@ def clean_sent_report_body(raw_body: str) -> str:
     return '\n'.join(compacted)
 
 
+def parse_body_report_date(body: str) -> Optional[str]:
+    """从正文开头几行提取报告自身日期（如「工作总结[2026-11-27]」）。
+
+    晚报正文首行通常是 `工作总结[YYYY-MM-DD]`，代表报告内容本身的日期。
+    用户次日补发前一工作日的晚报时，邮件客户端可能把主题改成当天日期，
+    此时必须按正文日期归档，避免出现「今天还没到晚上却已有今天晚报」。
+    """
+    if not body:
+        return None
+    checked = 0
+    for line in body.split('\n'):
+        if not line.strip():
+            continue
+        date_str = parse_summary_date_strict(line)
+        if date_str:
+            return date_str
+        checked += 1
+        if checked >= _BODY_DATE_SCAN_LINES:
+            break
+    return None
+
+
 def classify_sent_report(
     message: Message,
 ) -> Optional[HistoryRecord]:
@@ -133,32 +156,38 @@ def classify_sent_report(
 
     subj_date = parse_summary_date_strict(subject)
 
+    raw_body = extract_email_body(message)
+    cleaned_body = clean_sent_report_body(raw_body)
+    if not cleaned_body.strip():
+        return None
+
+    sent_date = sent_dt.date().isoformat() if sent_dt is not None else ''
+    body_date = parse_body_report_date(cleaned_body)
+    # 正文日期晚于实际发送日期视为异常（如提前写好的未来计划），不参与归档。
+    if body_date and sent_date and body_date > sent_date:
+        body_date = None
+
     # 分类：
     # 1. 主题含「工作计划/早报」-> 早报 (morning)
     # 2. 回复昨日工作总结但在中午前发送 -> 早报 (morning)，日期取实际发送日期
     # 3. 主题含「工作总结/晚报/日报」-> 晚报 (afternoon)
+    # 晚报日期优先取正文首行日期，其次主题日期，最后实际发送日期：
+    # 次日上午补发前一工作日晚报时，主题可能被改成当天日期，正文日期才是真实日期。
     if has_plan:
         kind = 'morning'
         date_str = (
-            sent_dt.date().isoformat()
-            if (is_reply and sent_dt is not None)
-            else (subj_date or (sent_dt.date().isoformat() if sent_dt else ''))
+            sent_date
+            if is_reply
+            else (subj_date or sent_date)
         )
     elif is_reply and sent_dt is not None and sent_dt.hour < 12:
         kind = 'morning'
-        date_str = sent_dt.date().isoformat()
+        date_str = sent_date
     else:
         kind = 'afternoon'
-        date_str = subj_date or (
-            sent_dt.date().isoformat() if sent_dt is not None else ''
-        )
+        date_str = body_date or subj_date or sent_date
 
     if not date_str:
-        return None
-
-    raw_body = extract_email_body(message)
-    cleaned_body = clean_sent_report_body(raw_body)
-    if not cleaned_body.strip():
         return None
 
     to_str = str(message.get('To', '') or '').strip()
@@ -208,6 +237,56 @@ class ReportHistoryStore:
                 rec = HistoryRecord.from_dict(raw)
                 if rec is not None:
                     self.records[rec.key] = rec
+        self._reconcile_body_dates()
+
+    def _reconcile_body_dates(self) -> None:
+        """按正文首行日期校正历史晚报记录（一次性自愈旧数据）。
+
+        旧版晚报仅按主题/发送日期归档，会把「次日上午补发的前一工作日晚报」
+        错归到补发当天。这里仅对晚报（afternoon）且正文日期不晚于当前归档
+        日期时做保守校正，并把校正结果写回本地文件。
+        """
+        with self._lock:
+            changed = 0
+            snapshot = list(self.records.items())
+            for key, rec in snapshot:
+                if self.records.get(key) is not rec:
+                    # 已被其他记录合并覆盖，跳过过期快照项
+                    continue
+                if rec.source != 'imap_sent' or rec.kind != 'afternoon':
+                    continue
+                body_date = parse_body_report_date(rec.body)
+                if not body_date or body_date == rec.date:
+                    continue
+                if body_date > rec.date:
+                    continue
+                new_key = f'{body_date}|{rec.kind}'
+                existing = self.records.get(new_key)
+                if existing is not None and (
+                    existing.source == 'auto'
+                    or (
+                        existing.sent_at
+                        and rec.sent_at
+                        and existing.sent_at >= rec.sent_at
+                    )
+                ):
+                    self.records.pop(key, None)
+                    changed += 1
+                    log(
+                        f'历史日报归档去重: {rec.date}|{rec.kind} 保留已有记录，'
+                        f'丢弃正文日期为 {body_date} 的重复归档'
+                    )
+                    continue
+                self.records[new_key] = replace(rec, date=body_date)
+                if new_key != key:
+                    self.records.pop(key, None)
+                changed += 1
+                log(
+                    f'历史日报归档日期校正: {rec.date}|{rec.kind} -> '
+                    f'{body_date}|{rec.kind}（按正文首行日期）'
+                )
+            if changed:
+                self.save()
 
     def save(self) -> None:
         with self._lock:
@@ -401,4 +480,5 @@ __all__ = [
     'ReportHistoryStore',
     'classify_sent_report',
     'clean_sent_report_body',
+    'parse_body_report_date',
 ]

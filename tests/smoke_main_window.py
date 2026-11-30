@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime as dt
 import os
 import sys
 import tempfile
@@ -18,6 +19,7 @@ import customtkinter as ctk
 from netguard.alerts import PersistentAlertPopup
 from netguard.daemon import NetGuardDaemon
 from netguard.main_window import MainWindow
+from netguard.report_history import HistoryRecord
 
 
 def main() -> None:
@@ -27,6 +29,28 @@ def main() -> None:
         mail_config_path=_TMP / 'mail.ini',
         mail_state_path=_TMP / 'mail_state.json',
     )
+
+    # 预置 45 天历史日报，验证分页只渲染 20 行/页且不重复查询
+    for i in range(45):
+        day = (dt.date(2026, 9, 1) + dt.timedelta(days=i)).isoformat()
+        daemon.history_store.upsert(
+            HistoryRecord(
+                date=day,
+                kind='morning',
+                subject=f'工作计划[{day}]',
+                sent_at=f'{day} 08:00:00',
+                body='冒烟测试内容',
+            )
+        )
+    query_calls = {'n': 0}
+    _orig_all_dates = daemon.history_store.all_dates_desc
+
+    def _counted_all_dates():
+        query_calls['n'] += 1
+        return _orig_all_dates()
+
+    daemon.history_store.all_dates_desc = _counted_all_dates  # type: ignore[assignment]
+
     ctk.set_appearance_mode('light')
     ctk.set_default_color_theme('blue')
     root = ctk.CTk()
@@ -49,6 +73,22 @@ def main() -> None:
     ):
         win.switch_page(page)
         root.update()
+
+    # 分页：45 天只渲染 20 行；翻页复用缓存，不重新查询
+    assert len(win._history_filtered_items) == 45
+    assert len(win._history_date_btns) == 20, len(win._history_date_btns)
+    assert query_calls['n'] == 1, query_calls
+    win._goto_history_page(1)
+    root.update()
+    assert win._history_page_index == 1
+    assert len(win._history_date_btns) == 20
+    win._goto_history_page(1)
+    root.update()
+    assert len(win._history_date_btns) == 5
+    win.switch_page('dashboard')
+    win.switch_page('history')
+    root.update()
+    assert query_calls['n'] == 1, '重复进入历史日报页不应重新查询'
 
     # 测试右下角常驻提醒弹窗渲染
     popup.update_alerts(

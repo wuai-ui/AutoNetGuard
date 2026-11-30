@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import json
 import os
 import sys
 import tempfile
@@ -614,6 +615,77 @@ class TestWorkSummaryAndSafetyLocks(unittest.TestCase):
         assert r_sum is not None
         self.assertEqual(r_sum.date, '2026-11-26')
         self.assertEqual(r_sum.kind, 'afternoon')
+
+    def test_classify_sent_report_prefers_body_date(self) -> None:
+        """次日上午补发前一工作日晚报时，应按正文首行日期归档。"""
+        msg = EmailMessage()
+        msg['Subject'] = '工作总结[2026-11-30]'
+        msg['Date'] = 'Mon, 30 Nov 2026 08:24:32 +0800'
+        msg['To'] = 'team@example.com'
+        msg.set_content(
+            '工作总结[2026-11-27]\n\n项目名称：示例项目\n一、主题：\n    1、完成任务'
+        )
+        rec = classify_sent_report(msg)
+        self.assertIsNotNone(rec)
+        assert rec is not None
+        self.assertEqual(rec.date, '2026-11-27')
+        self.assertEqual(rec.kind, 'afternoon')
+        self.assertEqual(rec.sent_at, '2026-11-30 08:24:32')
+
+    def test_history_store_reconciles_body_date_on_load(self) -> None:
+        """旧数据加载时按正文首行日期自愈校正，并持久化结果。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'report_history.json'
+            payload = {
+                'last_sync_at': '2026-11-30 14:21:53',
+                'records': [
+                    {
+                        'date': '2026-11-30',
+                        'kind': 'afternoon',
+                        'subject': '工作总结[2026-11-30]',
+                        'sent_at': '2026-11-30 08:24:32',
+                        'body': '工作总结[2026-11-27]\n\n项目名称：示例项目',
+                        'source': 'imap_sent',
+                        'message_id': '<a@example.com>',
+                    },
+                    {
+                        'date': '2026-11-27',
+                        'kind': 'morning',
+                        'subject': 'Re: 工作总结[2026-11-26]',
+                        'sent_at': '2026-11-27 08:16:54',
+                        'body': '工作总结[2026-11-27]\n\n补充内容',
+                        'source': 'imap_sent',
+                        'message_id': '<b@example.com>',
+                    },
+                    {
+                        'date': '2026-11-30',
+                        'kind': 'morning',
+                        'subject': '工作计划[2026-11-30]',
+                        'sent_at': '2026-11-30 08:00:00',
+                        'body': '补充编写接口自动化',
+                        'source': 'imap_sent',
+                        'message_id': '<c@example.com>',
+                    },
+                ],
+            }
+            path.write_text(
+                json.dumps(payload, ensure_ascii=False), encoding='utf-8'
+            )
+            store = ReportHistoryStore(path)
+            m_rec, a_rec = store.get_by_date('2026-11-27')
+            self.assertIsNotNone(m_rec)
+            self.assertIsNotNone(a_rec)
+            assert a_rec is not None
+            self.assertEqual(a_rec.subject, '工作总结[2026-11-30]')
+            self.assertEqual(a_rec.sent_at, '2026-11-30 08:24:32')
+            m2, a2 = store.get_by_date('2026-11-30')
+            self.assertIsNotNone(m2)
+            self.assertIsNone(a2)
+
+            # 校正结果已写回文件，重新加载仍归档在 11-27
+            reloaded = ReportHistoryStore(path)
+            _, a_reloaded = reloaded.get_by_date('2026-11-27')
+            self.assertIsNotNone(a_reloaded)
 
     def test_history_range_filter_and_export(self) -> None:
         """测试历史日报按近一周/近一月/近一年/全部筛选以及导出 .md/.txt。"""
