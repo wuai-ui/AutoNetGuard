@@ -11,7 +11,6 @@
 
 from __future__ import annotations
 
-import base64
 import configparser
 import datetime
 import imaplib
@@ -35,10 +34,9 @@ from email.utils import formatdate, getaddresses, make_msgid, parseaddr
 from pathlib import Path
 from typing import Callable, Optional
 
-import win32crypt
-
 from .config import is_valid_hhmm, normalize_hhmm
 from .logging_utils import log
+from .secret_store import protect_secret, unprotect_secret
 from .paths import MAIL_CONFIG_FILE, MAIL_STATE_FILE
 from .report_history import (
     HistoryRecord,
@@ -74,7 +72,9 @@ from .workdays import day_status, next_workday, parse_iso_date
 from .workbench import (
     DEFAULT_WORKBENCH_BASE_URL,
     DEFAULT_WORKBENCH_TRIGGER_MINUTES,
+    WorkbenchAuthError,
     WorkbenchError,
+    fetch_cert_fingerprint,
     trigger_work_log,
 )
 
@@ -86,6 +86,7 @@ MAX_SENT_DATE_HISTORY = 180
 SEND_JITTER_MAX_SECONDS = 300  # 发送时间随机偏移上限：设定时间前后 5 分钟
 SEND_JITTER_MIN_GAP_SECONDS = 15  # 避免随机到几乎与设定时间完全一致
 NETWORK_READY_DELAY_MINUTES = 5  # 开网后至少等待 5 分钟才允许联网操作
+WORKBENCH_MAX_AUTH_FAILURES = 3  # 工作台连续认证失败上限（防止账号被锁定）
 
 
 def _random_send_offset_seconds() -> int:
@@ -194,6 +195,7 @@ class MailConfig:
     imap_poll_minutes: int = 5
     command_senders: str = ''
     command_token: str = ''
+    command_token_enc: str = ''
 
     # 傍晚日报 3 次精准扫描
     summary_enabled: bool = False
@@ -215,6 +217,7 @@ class MailConfig:
     workbench_username: str = ''
     workbench_password_enc: str = ''
     workbench_email: str = ''
+    workbench_cert_sha256: str = ''
     workbench_trigger_minutes: int = DEFAULT_WORKBENCH_TRIGGER_MINUTES
 
     # 早报库存与提醒
@@ -250,6 +253,8 @@ class MailState:
     workbench_triggered_dates: list[str] = field(default_factory=list)
     workbench_last_result: str = ''
     workbench_last_result_at: str = ''
+    workbench_auth_fail_date: str = ''
+    workbench_auth_fail_count: int = 0
 
     # 每日早报/晚报随机发送偏移（按日期固定，单位秒，范围 ±300）
     send_jitter: dict[str, dict[str, int]] = field(default_factory=dict)
@@ -291,35 +296,22 @@ def _single_line(value: str) -> str:
     return str(value).replace('\r', ' ').replace('\n', ' ').strip()
 
 
+def _mask_recipients(raw: str) -> str:
+    """日志中只保留首个收件人 + 人数，避免完整领导名单落盘。"""
+    text = _single_line(raw).replace('，', ',')
+    parts = [part.strip() for part in text.split(',') if part.strip()]
+    if not parts:
+        return ''
+    if len(parts) == 1:
+        return parts[0]
+    return f'{parts[0]} 等 {len(parts)} 人'
+
+
 def _atomic_write(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temp = path.with_name(path.name + '.tmp')
     temp.write_text(text, encoding='utf-8')
     os.replace(temp, path)
-
-
-def protect_secret(value: str, description: str) -> str:
-    """用 Windows DPAPI 加密敏感信息（仅当前用户可解密）。"""
-    if not value:
-        return ''
-    blob = win32crypt.CryptProtectData(
-        value.encode('utf-8'), description, None, None, None, 0
-    )
-    return base64.b64encode(blob).decode('ascii')
-
-
-def unprotect_secret(encoded: str, description: str) -> str:
-    if not encoded:
-        return ''
-    try:
-        blob = base64.b64decode(encoded.encode('ascii'))
-        _, data = win32crypt.CryptUnprotectData(
-            blob, None, None, None, 0
-        )
-        return data.decode('utf-8')
-    except Exception as exc:
-        log(f'解密邮件授权码失败（{description}）: {exc}')
-        return ''
 
 
 def load_mail_config(path: Path = MAIL_CONFIG_FILE) -> MailConfig:
@@ -400,9 +392,17 @@ def load_mail_config(path: Path = MAIL_CONFIG_FILE) -> MailConfig:
     config.command_senders = (
         section.get('command_senders') or ''
     ).strip()
-    config.command_token = (
-        section.get('command_token') or ''
+    config.command_token_enc = (
+        section.get('command_token_enc') or ''
     ).strip()
+    if config.command_token_enc:
+        config.command_token = unprotect_secret(
+            config.command_token_enc, 'AutoNetGuard Command Token'
+        )
+    else:
+        config.command_token = (
+            section.get('command_token') or ''
+        ).strip()
 
     config.summary_enabled = _safe_bool(
         section.get('summary_enabled'), False
@@ -467,6 +467,9 @@ def load_mail_config(path: Path = MAIL_CONFIG_FILE) -> MailConfig:
     config.workbench_email = (
         section.get('workbench_email') or ''
     ).strip()
+    config.workbench_cert_sha256 = (
+        section.get('workbench_cert_sha256') or ''
+    ).strip().lower()
     config.workbench_trigger_minutes = _clamp(
         _safe_int(
             section.get('workbench_trigger_minutes'),
@@ -540,7 +543,9 @@ imap_password_enc = {_single_line(config.imap_password_enc)}
 imap_folder = {_single_line(config.imap_folder) or 'INBOX'}
 imap_poll_minutes = {_clamp(int(config.imap_poll_minutes), 1, 1440)}
 command_senders = {_single_line(config.command_senders)}
-command_token = {_single_line(config.command_token)}
+; 远程控制命令 token 使用 Windows DPAPI 加密保存
+command_token_enc = {_single_line(protect_secret(config.command_token, 'AutoNetGuard Command Token'))}
+command_token =
 
 ; ===== 傍晚工作总结 3 次精准扫描 =====
 summary_enabled = {flag(config.summary_enabled)}
@@ -563,6 +568,8 @@ workbench_username = {_single_line(config.workbench_username)}
 workbench_password_enc = {_single_line(config.workbench_password_enc)}
 ; 日志邮件接收邮箱（留空则使用 SMTP 邮箱账号，绝不使用汇报收件人列表）
 workbench_email = {_single_line(config.workbench_email)}
+; 工作台服务器证书 SHA-256 指纹（内网自签证书时必填，可在设置页一键获取）
+workbench_cert_sha256 = {_single_line(config.workbench_cert_sha256)}
 ; 首次扫描前提前多少分钟触发（默认 2 分钟）
 workbench_trigger_minutes = {_clamp(int(config.workbench_trigger_minutes), 1, 60)}
 
@@ -655,6 +662,12 @@ def load_mail_state(path: Path = MAIL_STATE_FILE) -> MailState:
     state.workbench_last_result_at = str(
         data.get('workbench_last_result_at') or ''
     ).strip()
+    state.workbench_auth_fail_date = str(
+        data.get('workbench_auth_fail_date') or ''
+    ).strip()
+    state.workbench_auth_fail_count = max(
+        0, _safe_int(data.get('workbench_auth_fail_count'), 0)
+    )
 
     raw_jitter = data.get('send_jitter')
     if isinstance(raw_jitter, dict):
@@ -734,6 +747,11 @@ def _imap_connect(
     if not host:
         raise MailError('未配置 IMAP 服务器')
     security = _security(config.imap_security)
+    if security == 'none':
+        raise MailError(
+            '为保护账号密码，IMAP 安全模式不能为 none，'
+            '请使用 SSL 或 STARTTLS'
+        )
     try:
         if security == 'ssl':
             return imaplib.IMAP4_SSL(
@@ -843,6 +861,11 @@ def send_mail(
     )
     message = build_message(config, subject, body, to=to)
     security = _security(config.smtp_security)
+    if security == 'none' and config.smtp_username.strip():
+        raise MailError(
+            '为保护账号密码，SMTP 安全模式不能为 none，'
+            '请使用 SSL 或 STARTTLS'
+        )
 
     server = None
     try:
@@ -1318,7 +1341,8 @@ class MailService:
                 store.mark_sent(item.id, sent_ts)
             log(
                 f'邮件已发送（已上锁防重发）: {item.date} '
-                f'{item.slot_label()} | {subject} -> {recipient}'
+                f'{item.slot_label()} | {_single_line(subject)} -> '
+                f'{_mask_recipients(recipient)}'
             )
             self._check_and_emit_alerts(current_now)
             return True, f'已发送: {subject}'
@@ -2276,6 +2300,41 @@ class MailService:
             self.state.workbench_last_result_at = stamp
             save_mail_state(self.state, self.state_path)
 
+    def _workbench_auth_locked(self) -> bool:
+        """当日认证失败达到上限后，停止继续尝试，避免锁死公司账号。"""
+        today = datetime.date.today().isoformat()
+        with self._lock:
+            return (
+                self.state.workbench_auth_fail_date == today
+                and self.state.workbench_auth_fail_count
+                >= WORKBENCH_MAX_AUTH_FAILURES
+            )
+
+    def _record_workbench_auth_failure(self) -> int:
+        today = datetime.date.today().isoformat()
+        with self._lock:
+            if self.state.workbench_auth_fail_date != today:
+                self.state.workbench_auth_fail_date = today
+                self.state.workbench_auth_fail_count = 0
+            self.state.workbench_auth_fail_count = min(
+                99, self.state.workbench_auth_fail_count + 1
+            )
+            count = self.state.workbench_auth_fail_count
+            save_mail_state(self.state, self.state_path)
+            return count
+
+    def _reset_workbench_auth_failures(self) -> None:
+        today = datetime.date.today().isoformat()
+        with self._lock:
+            if (
+                self.state.workbench_auth_fail_date == today
+                and self.state.workbench_auth_fail_count == 0
+            ):
+                return
+            self.state.workbench_auth_fail_date = today
+            self.state.workbench_auth_fail_count = 0
+            save_mail_state(self.state, self.state_path)
+
     def _maybe_trigger_workbench_log(
         self,
         config: MailConfig,
@@ -2295,6 +2354,8 @@ class MailService:
             or not cfg.workbench_username.strip()
             or not cfg.workbench_password_enc.strip()
         ):
+            return False
+        if self._workbench_auth_locked():
             return False
         is_work, _ = self.get_day_work_status(today, cfg)
         if not is_work:
@@ -2342,7 +2403,28 @@ class MailService:
                 self._workbench_password(config),
                 self._workbench_email(config),
                 day=day,
+                cert_pin=config.workbench_cert_sha256,
             )
+        except WorkbenchAuthError as exc:
+            count = self._record_workbench_auth_failure()
+            if count >= WORKBENCH_MAX_AUTH_FAILURES:
+                self._next_workbench_retry = time.monotonic() + 3600 * 12
+                self._record_workbench_result(
+                    False,
+                    f'认证失败 {count} 次，今日已停止自动重试，'
+                    '请检查工作台账号/密码',
+                )
+                log(
+                    f'工作台认证失败已达 {count} 次，今日停止重试: {exc}'
+                )
+            else:
+                self._next_workbench_retry = time.monotonic() + 180
+                self._record_workbench_result(
+                    False,
+                    f'认证失败（{count}/{WORKBENCH_MAX_AUTH_FAILURES}）: {exc}',
+                )
+                log(f'工作台认证失败（{count} 次）: {exc}')
+            return
         except WorkbenchError as exc:
             self._next_workbench_retry = time.monotonic() + 180
             self._record_workbench_result(False, str(exc))
@@ -2364,12 +2446,18 @@ class MailService:
                 self.state.workbench_triggered_dates = sorted(
                     set(self.state.workbench_triggered_dates)
                 )[-MAX_SENT_DATE_HISTORY:]
+            self.state.workbench_auth_fail_date = day_str
+            self.state.workbench_auth_fail_count = 0
             self.state.workbench_last_result = f'成功：{message}'
             self.state.workbench_last_result_at = (
                 datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
             )
             save_mail_state(self.state, self.state_path)
         log(f'工作台日志邮件自动触发成功: {day_str} | {message}')
+
+    def fetch_workbench_cert_fingerprint(self, base_url: str) -> str:
+        """获取工作台证书 SHA-256 指纹（不发送账号密码）。"""
+        return fetch_cert_fingerprint((base_url or '').strip())
 
     def trigger_workbench_now(self) -> dict:
         """手动触发一次工作台日志邮件（仅发到本人邮箱，不占用晚报硬锁）。"""
@@ -2381,14 +2469,36 @@ class MailService:
                 '请先在「系统设置 → 日报扫描与提醒规则」填写工作台地址、'
                 '账号与密码并保存'
             )
-        email = self._workbench_email(cfg)
-        result = trigger_work_log(
-            cfg.workbench_base_url,
-            cfg.workbench_username,
-            self._workbench_password(cfg),
-            email,
-            day=datetime.date.today(),
-        )
+        if self._workbench_auth_locked():
+            raise WorkbenchError(
+                f'今日工作台认证失败已达 {WORKBENCH_MAX_AUTH_FAILURES} 次，'
+                '已停止重试，请检查账号/密码'
+            )
+        with self._lock:
+            if self._workbench_inflight:
+                raise WorkbenchError('工作台日志触发正在进行中，请稍候')
+            self._workbench_inflight = True
+        try:
+            email = self._workbench_email(cfg)
+            result = trigger_work_log(
+                cfg.workbench_base_url,
+                cfg.workbench_username,
+                self._workbench_password(cfg),
+                email,
+                day=datetime.date.today(),
+                cert_pin=cfg.workbench_cert_sha256,
+            )
+        except WorkbenchAuthError as exc:
+            count = self._record_workbench_auth_failure()
+            self._record_workbench_result(
+                False,
+                f'认证失败（{count}/{WORKBENCH_MAX_AUTH_FAILURES}）: {exc}',
+            )
+            raise
+        finally:
+            with self._lock:
+                self._workbench_inflight = False
+        self._reset_workbench_auth_failures()
         message = str(result.get('message') or '已触发')
         self._record_workbench_result(True, message)
         return result
@@ -2977,7 +3087,9 @@ class MailService:
                         continue
                     matched += 1
                     if self.history_store.upsert(
-                        record, prefer_existing_auto=True
+                        record,
+                        prefer_existing_auto=True,
+                        persist=False,
                     ):
                         saved += 1
                 except Exception as exc:
@@ -3013,6 +3125,11 @@ class MailService:
         if not allowed:
             self._log_error_throttled(
                 'IMAP 远程控制已启用但未配置允许的发件人，已跳过。'
+            )
+            return 0
+        if not config.command_token.strip():
+            self._log_error_throttled(
+                'IMAP 远程控制已启用但未配置命令 token，已跳过。'
             )
             return 0
 

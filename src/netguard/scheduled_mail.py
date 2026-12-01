@@ -20,6 +20,7 @@ from typing import Optional
 from .config import normalize_hhmm
 from .logging_utils import log
 from .paths import MAIL_SCHEDULE_FILE
+from .secret_store import decode_from_storage, encode_for_storage
 
 DEFAULT_MORNING = '08:00'
 DEFAULT_AFTERNOON = '18:30'
@@ -169,7 +170,11 @@ class ScheduleStore:
         if not self.path.exists():
             return
         try:
-            data = json.loads(self.path.read_text(encoding='utf-8'))
+            raw_text = self.path.read_text(encoding='utf-8')
+            text = decode_from_storage(
+                raw_text, 'AutoNetGuard Scheduled Mails'
+            )
+            data = json.loads(text)
         except Exception as exc:
             log(f'读取定时邮件失败: {exc}')
             return
@@ -224,10 +229,11 @@ class ScheduleStore:
             try:
                 self.path.parent.mkdir(parents=True, exist_ok=True)
                 temp = self.path.with_name(self.path.name + '.tmp')
-                temp.write_text(
+                content = encode_for_storage(
                     json.dumps(data, ensure_ascii=False, indent=2),
-                    encoding='utf-8',
+                    'AutoNetGuard Scheduled Mails',
                 )
+                temp.write_text(content, encoding='utf-8')
                 os.replace(temp, self.path)
             except Exception as exc:
                 log(f'保存定时邮件失败: {exc}')

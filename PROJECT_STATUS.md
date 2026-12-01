@@ -1,7 +1,7 @@
 # AutoNetGuard 开发交接文档与全过程复盘
 
 > 最后更新：2026-12-01  
-> 当前版本：`2.2.6`  
+> 当前版本：`2.2.7`  
 > 源码仓库：`D:\AutoNetGuard`（GitHub：`zfstorm/AutoNetGuard`）  
 > 运行形态：Windows 现代化多页面托盘应用（CustomTkinter + pystray），管理员权限，单实例  
 > 隐私声明：本文档与源码仓库**不包含任何真实邮箱账号、授权码、同事名单或个人日报内容**；真实运行配置仅保存在本机运行目录并已全部纳入 `.gitignore`。
@@ -140,6 +140,23 @@ AutoNetGuard 最初只是一个「每晚定时禁用网卡」的单文件小脚�
   - **设置页统一校验**：早报需 ≥ 开网+5 分钟+随机偏移；晚报扫描需 ≥ 开网+5 分钟+随机偏移+工作台提前量；第二次扫描窗口与断网前第三次扫描必须早于断网。冲突时弹窗拒绝保存；
   - **手动操作统一前置检查**：历史同步、只读预览、手动发送、测试 SMTP/IMAP、工作台触发等，窗口外弹窗提示并拒绝执行。
 
+### 问题 15：本地目录权限过宽、工作台 TLS 不校验、静态数据明文等安全隐患
+- **现象与风险**：
+  1. `D:\ACE`、`D:\ACE\AutoNetGuard` 原为 `Authenticated Users:(M)`，任何本机登录用户可替换 exe/篡改 `mail.ini`（程序以管理员运行，存在本地提权与凭据窃取风险）；
+  2. 工作台使用 `ssl._create_unverified_context()`，且允许 `http://`，内网中间人可截获工作台密码/token；
+  3. 工作台密码错误时会每 3 分钟重试到触发窗口结束，可能触发公司账号锁定；
+  4. `report_history.json`、`scheduled_mails.json` 正文与收件人明文落盘，日志包含完整领导收件人列表；
+  5. SMTP/IMAP 允许 `none` 明文模式；远程控制 token 明文保存且允许空 token。
+- **解决方案**（v2.2.7）：
+  - **ACL 收紧**：`D:\ACE`、`D:\ACE\AutoNetGuard`、`D:\AutoNetGuard` 改为仅 Administrators/SYSTEM，修改前已备份 ACL；
+  - **工作台 HTTPS + 证书固定**：强制 https；支持在设置页一键获取服务器证书 SHA-256 指纹并持久化，每次请求先校验证书指纹再发送账号密码；无指纹时必须通过系统信任链；
+  - **认证失败上限**：区分认证失败与网络失败，连续 3 次认证失败当天停止重试，成功登录清零；
+  - **静态数据加密**：新增 `secret_store.py`，历史日报与定时邮件 JSON 使用 DPAPI 整文件加密（兼容旧明文，首次保存自动迁移）；提供 `tools/decrypt_local_data.py` 用于回滚/排查；
+  - **日志脱敏**：发送日志只记录「首个收件人 等 N 人」，主题换行清理；
+  - **传输安全**：SMTP/IMAP 启用账号密码时禁止 `none`，必须 SSL/STARTTLS；
+  - **远程控制**：必须同时配置发件人白名单与命令 token，token 使用 DPAPI 加密。
+  - 详见 [SECURITY.md](SECURITY.md)。
+
 ---
 
 ## 3. 系统架构与目录结构
@@ -169,13 +186,15 @@ D:\AutoNetGuard\
 ├─ config.ini                    # 网卡配置模板（不要用它覆盖运行目录配置）
 ├─ README.md                     # GitHub 项目介绍文档
 ├─ PROJECT_STATUS.md             # 本开发交接与复盘文档
+├─ WORKBENCH_INTEGRATION.md      # 工作台日志机器人接口逆向与集成记录
+├─ SECURITY.md                   # 安全防护现状、加固记录与剩余 IT 事项
 ├─ .gitignore                    # 已排除 mail.ini / state.json / report_history.json / guard.log 等
 ├─ assets\
 │  └─ AutoNetGuard.ico           # 应用/窗口图标
 ├─ src\
 │  ├─ auto_net_guard.py          # 程序入口、--check 自检、--show 立即打开主界面
 │  └─ netguard\
-│     ├─ __init__.py             # 版本号（2.2.6）、APP_NAME
+│     ├─ __init__.py             # 版本号（2.2.7）、APP_NAME
 │     ├─ paths.py                # 数据文件与日志路径统一管理
 │     ├─ logging_utils.py        # 每行时间戳日志、30 天自动滚动裁剪
 │     ├─ config.py               # GuardConfig / RuntimeState 读写与迁移
@@ -184,9 +203,10 @@ D:\AutoNetGuard\
 │     ├─ adapters.py             # UTF-8 PowerShell 物理网卡探测与启停
 │     ├─ daemon.py               # 核心守护进程
 │     ├─ mail.py                 # SMTP/IMAP、DPAPI、每日限发1次硬锁、3次扫描、已发送同步
+│     ├─ secret_store.py         # DPAPI 加解密与敏感 JSON 文件落盘辅助
 │     ├─ work_summary.py         # 草稿 HTML 解析、段落剔除、质量校验、3次时间计算
 │     ├─ workbench.py            # 苏打工作台日志机器人自动触发（验证码登录/签名/筛选）
-│     ├─ scheduled_mail.py       # 定时计划数据模型与 JSON 持久化
+│     ├─ scheduled_mail.py       # 定时计划数据模型与加密 JSON 持久化
 │     ├─ report_history.py       # 历史日报归档与「已发送」清洗分类
 │     ├─ alerts.py               # 右下角常驻不自动关闭提醒弹窗
 │     ├─ main_window.py          # CustomTkinter 7 页现代主界面与单持久 UI 线程
@@ -197,17 +217,18 @@ D:\AutoNetGuard\
 │     └─ schedule_dialog.py      # 旧版定时邮件弹窗兼容模块
 ├─ tests\
 │  ├─ test_scheduler.py          # 23 个网卡调度、BOM、日志、节假日测试
-│  ├─ test_mail.py               # 17 个 DPAPI、队列、命令、本地假 SMTP 测试
+│  ├─ test_mail.py               # 19 个 DPAPI、配置加密、队列、命令与本地假 SMTP 测试
 │  ├─ test_scheduled_mail.py     # 7 个定时存储与发送状态流测试
-│  ├─ test_work_summary.py       # 27 个硬锁、3次扫描、优先级、节假日、随机偏移、联网窗口与占位拦截测试
-│  ├─ test_workbench.py          # 10 个工作台触发、签名、调度门禁、随机偏移与配置往返测试
+│  ├─ test_work_summary.py       # 28 个硬锁、3次扫描、优先级、节假日、随机偏移、联网窗口、加密与占位拦截测试
+│  ├─ test_workbench.py          # 12 个工作台触发、签名、HTTPS、认证上限、调度门禁与配置往返测试
 │  ├─ smoke_main_window.py       # 7 页面主界面与右下角常驻弹窗冒烟测试
 │  └─ smoke_*.py                 # 守护进程/托盘/日志保留等冒烟测试
 └─ tools\
    ├─ make_icon.py               # 生成 ico
    ├─ analyze_log.py             # 日志顺序与异常分析
    ├─ normalize_log.py           # 历史无时间戳续行修复
-   └─ trim_log.py                # 按天裁剪日志
+   ├─ trim_log.py                # 按天裁剪日志
+   └─ decrypt_local_data.py      # 临时解密历史/定时数据（仅回滚或排查用）
 ```
 
 ---
@@ -220,17 +241,17 @@ D:\AutoNetGuard\
 | --- | --- |
 | `config.ini` | 网卡选择、每日断网/开网时间、单次定时、节假日开关与自定义休假/加班 |
 | `state.json` | 网卡今日执行状态、暂停状态、由助手停用的网卡列表 |
-| `mail.ini` | SMTP/IMAP 服务器、账号、DPAPI 加密授权码、汇报收件人、3 次扫描与提醒规则、工作台账号与 DPAPI 加密密码 |
-| `mail_state.json` | **每日早/晚报已发日期硬锁账本**、3 次扫描进度、工作台日志触发账本与最近结果、未关闭的跨夜日报告警、待发队列 |
-| `scheduled_mails.json` | 未来排期中已填写的早报/晚报与自定义定时邮件 |
-| `report_history.json` | 本地归档的历史早报与晚报（含自动发送 + 邮箱「已发送」同步） |
+| `mail.ini` | SMTP/IMAP 服务器、账号、DPAPI 加密授权码、汇报收件人、3 次扫描与提醒规则、工作台账号/DPAPI 加密密码/证书指纹、DPAPI 加密命令 token |
+| `mail_state.json` | **每日早/晚报已发日期硬锁账本**、3 次扫描进度、工作台日志触发账本/认证失败计数、未关闭的跨夜日报告警、待发队列 |
+| `scheduled_mails.json` | 未来排期中已填写的早报/晚报与自定义定时邮件（DPAPI 加密） |
+| `report_history.json` | 本地归档的历史早报与晚报（DPAPI 加密，含自动发送 + 邮箱「已发送」同步） |
 | `guard.log` | 运行日志（每行带时间戳，自动保留最近 30 天） |
 
 ---
 
 ## 5. 测试、打包与部署命令速查
 
-### 5.1 全量自动化测试（84 个单元测试 + 冒烟 + 自检）
+### 5.1 全量自动化测试（89 个单元测试 + 冒烟 + 自检）
 
 ```powershell
 python tests/test_work_summary.py
@@ -285,5 +306,6 @@ Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{
 ## 6. 后续可扩展方向与安全提醒
 
 1. **节假日历年维护**：2028 年国务院节假日公布后，在 [workdays.py](src/netguard/workdays.py) 的 `CN_HOLIDAYS` 与 `CN_WORKDAYS_OVERRIDE` 中追加当年日期即可（也可临时通过设置页的自定义休假/加班字段覆盖）。
-2. **定时邮件正文加密**：目前授权码已通过 Windows DPAPI 加密，`scheduled_mails.json` 与 `report_history.json` 为本机明文 JSON，如对本地静态加密有要求可复用 `protect_secret` 扩展。
+2. **静态数据加密（已实现）**：`scheduled_mails.json` 与 `report_history.json` 自 v2.2.7 起使用 DPAPI 整文件加密；注意文件与当前 Windows 用户绑定，回滚/排查可使用 `tools/decrypt_local_data.py`。
 3. **凭证轮换习惯**：客户端专用密码支持随时在网页邮箱重新生成与撤销，如曾在任意沟通工具中传输过，建议及时轮换并在主界面 **「⚙️ 系统设置 → 邮箱账号与收件人」** 更新。
+4. **剩余 IT 事项**：代码签名、BitLocker、内部 CA 安装等无法由程序完成，详见 [SECURITY.md](SECURITY.md)。

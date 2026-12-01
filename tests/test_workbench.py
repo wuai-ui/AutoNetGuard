@@ -132,7 +132,15 @@ class TestWorkbenchPayloadAndTrigger(unittest.TestCase):
         entry = _entry()
         calls: list[tuple[str, str]] = []
 
-        def fake_http(url, *, method='GET', body=None, headers=None, timeout=25):
+        def fake_http(
+            url,
+            *,
+            method='GET',
+            body=None,
+            headers=None,
+            timeout=25,
+            cert_pin='',
+        ):
             calls.append((url, method))
             if url.endswith('/user/code'):
                 return {'text': 'AB12', 'data': '<svg/>'}
@@ -176,6 +184,19 @@ class TestWorkbenchPayloadAndTrigger(unittest.TestCase):
         )
 
 
+    def test_http_base_url_rejected(self) -> None:
+        with patch.object(workbench, '_http_json') as mocked:
+            with self.assertRaises(workbench.WorkbenchError) as ctx:
+                trigger_work_log(
+                    'http://example.internal:18889',
+                    'zf',
+                    'secret',
+                    'me@example.com',
+                )
+            self.assertIn('https', str(ctx.exception))
+            mocked.assert_not_called()
+
+
 class TestMailServiceWorkbenchSchedule(unittest.TestCase):
     def _service(self, tmp: str) -> MailService:
         svc = MailService(
@@ -207,6 +228,18 @@ class TestMailServiceWorkbenchSchedule(unittest.TestCase):
         )
         base.update(kwargs)
         return MailConfig(**base)
+
+    def test_auth_failure_cap(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            svc = self._service(tmp)
+            self.assertFalse(svc._workbench_auth_locked())
+            for expected in (1, 2, 3):
+                self.assertEqual(
+                    svc._record_workbench_auth_failure(), expected
+                )
+            self.assertTrue(svc._workbench_auth_locked())
+            svc._reset_workbench_auth_failures()
+            self.assertFalse(svc._workbench_auth_locked())
 
     def test_trigger_time_is_before_first_scan(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

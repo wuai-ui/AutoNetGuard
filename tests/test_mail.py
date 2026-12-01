@@ -24,6 +24,7 @@ os.environ.setdefault(
 from netguard.mail import (  # noqa: E402
     MAX_OUTBOX,
     MailConfig,
+    MailError,
     MailService,
     build_message,
     load_mail_config,
@@ -141,6 +142,36 @@ class MailConfigTests(unittest.TestCase):
             unprotect_secret(encrypted, 'AutoNetGuard test'),
             '授权码-123',
         )
+
+    def test_command_token_encrypted_at_rest(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'mail.ini'
+            save_mail_config(
+                MailConfig(
+                    command_senders='b@example.com',
+                    command_token='super-secret-token',
+                ),
+                path,
+            )
+            raw = path.read_text(encoding='utf-8')
+            self.assertNotIn('super-secret-token', raw)
+            self.assertIn('command_token_enc =', raw)
+            loaded = load_mail_config(path)
+            self.assertEqual(loaded.command_token, 'super-secret-token')
+
+    def test_smtp_none_security_rejected_when_authenticated(self) -> None:
+        config = MailConfig(
+            smtp_enabled=True,
+            smtp_host='127.0.0.1',
+            smtp_port=1,
+            smtp_security='none',
+            smtp_username='a@example.com',
+            mail_from='a@example.com',
+            mail_to='b@example.com',
+        )
+        with self.assertRaises(MailError) as ctx:
+            send_mail(config, '主题', '正文', to='b@example.com')
+        self.assertIn('none', str(ctx.exception))
 
     def test_config_roundtrip(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

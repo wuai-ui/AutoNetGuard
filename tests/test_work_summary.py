@@ -1181,6 +1181,63 @@ class TestWorkSummaryAndSafetyLocks(unittest.TestCase):
             assert missed is not None
             self.assertEqual(missed.status, 'missed')
 
+    def test_sensitive_stores_encrypted_at_rest(self) -> None:
+        """历史日报与定时邮件正文应 DPAPI 加密落盘，且可正常回读。"""
+        from netguard.report_history import HistoryRecord, ReportHistoryStore
+        from netguard.secret_store import decode_from_storage
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sched = ScheduleStore(root / 'scheduled_mails.json')
+            sched.upsert(
+                ScheduledMail(
+                    id='2026-12-02|morning',
+                    date='2026-12-02',
+                    slot='morning',
+                    scheduled_at='2026-12-02 08:00',
+                    to='team@example.com',
+                    subject='工作计划[2026-12-02]',
+                    body='项目名称：敏感内容\n一、主题：\n    1、测试',
+                    status='pending',
+                )
+            )
+            raw = (root / 'scheduled_mails.json').read_text(
+                encoding='utf-8'
+            )
+            self.assertFalse(raw.lstrip().startswith('{'))
+            self.assertNotIn('敏感内容', raw)
+            self.assertIn(
+                '敏感内容',
+                decode_from_storage(
+                    raw, 'AutoNetGuard Scheduled Mails'
+                ),
+            )
+            items = ScheduleStore(
+                root / 'scheduled_mails.json'
+            ).all_items()
+            self.assertEqual(len(items), 1)
+            self.assertIn('敏感内容', items[0].body)
+
+            hist = ReportHistoryStore(root / 'report_history.json')
+            hist.upsert(
+                HistoryRecord(
+                    date='2026-12-02',
+                    kind='morning',
+                    subject='工作计划[2026-12-02]',
+                    sent_at='2026-12-02 08:00:00',
+                    body='历史敏感内容',
+                )
+            )
+            raw = (root / 'report_history.json').read_text(
+                encoding='utf-8'
+            )
+            self.assertNotIn('历史敏感内容', raw)
+            reloaded = ReportHistoryStore(root / 'report_history.json')
+            m_rec, _ = reloaded.get_by_date('2026-12-02')
+            self.assertIsNotNone(m_rec)
+            assert m_rec is not None
+            self.assertIn('历史敏感内容', m_rec.body)
+
     def test_history_range_filter_and_export(self) -> None:
         """测试历史日报按近一周/近一月/近一年/全部筛选以及导出 .md/.txt。"""
         from netguard.report_history import HistoryRecord

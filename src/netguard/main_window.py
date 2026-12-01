@@ -3219,6 +3219,7 @@ class MainWindow:
         self._r_wb_user = tk.StringVar(value='')
         self._r_wb_pwd = tk.StringVar(value='')
         self._r_wb_email = tk.StringVar(value='')
+        self._r_wb_pin = tk.StringVar(value='')
         self._r_wb_min = tk.StringVar(value='2')
 
         ctk.CTkCheckBox(
@@ -3308,6 +3309,14 @@ class MainWindow:
         _row_entry(
             rule_scroll,
             19,
+            '证书 SHA-256：',
+            self._r_wb_pin,
+            420,
+            hint='内网自签证书必填；可点下方「获取当前证书指纹」自动填入',
+        )
+        _row_entry(
+            rule_scroll,
+            20,
             '提前触发分钟：',
             self._r_wb_min,
             100,
@@ -3315,7 +3324,17 @@ class MainWindow:
         )
 
         wb_bar = ctk.CTkFrame(rule_scroll, fg_color='transparent')
-        wb_bar.grid(row=20, column=0, columnspan=2, sticky='ew', pady=(6, 4))
+        wb_bar.grid(row=21, column=0, columnspan=2, sticky='ew', pady=(6, 4))
+        ctk.CTkButton(
+            wb_bar,
+            text='🔐 获取当前证书指纹',
+            font=(_FONT, 12),
+            height=32,
+            fg_color=C_SUCCESS_BG,
+            hover_color='#D1FAE5',
+            text_color=C_SUCCESS,
+            command=self._fetch_workbench_pin,
+        ).pack(side='left')
         ctk.CTkButton(
             wb_bar,
             text='⚡ 测试触发工作台日志（只发本人邮箱）',
@@ -3343,7 +3362,7 @@ class MainWindow:
             height=36,
             fg_color=C_PRIMARY,
             command=self._save_mail_settings,
-        ).grid(row=21, column=0, columnspan=2, sticky='w', pady=(14, 6))
+        ).grid(row=22, column=0, columnspan=2, sticky='w', pady=(14, 6))
 
     def _apply_provider_preset(self, choice: str) -> None:
         preset = PROVIDERS.get(choice, {})
@@ -3414,6 +3433,7 @@ class MainWindow:
         self._r_wb_user.set(mc.workbench_username)
         self._r_wb_pwd.set('')
         self._r_wb_email.set(mc.workbench_email)
+        self._r_wb_pin.set(mc.workbench_cert_sha256)
         self._r_wb_min.set(str(mc.workbench_trigger_minutes))
 
     def _toggle_autostart_setting(self) -> None:
@@ -3515,6 +3535,7 @@ class MainWindow:
             ),
             workbench_username=self._r_wb_user.get().strip(),
             workbench_email=self._r_wb_email.get().strip(),
+            workbench_cert_sha256=self._r_wb_pin.get().strip(),
             workbench_trigger_minutes=max(
                 1, min(60, _int_or(self._r_wb_min.get(), 2))
             ),
@@ -3589,6 +3610,36 @@ class MainWindow:
         )
         self._m_pwd.set('')
         messagebox.showinfo('已保存', '邮箱与扫描规则设置已立即生效。', parent=self.root)
+
+    def _fetch_workbench_pin(self) -> None:
+        if not self._ensure_network_allowed('获取工作台证书指纹'):
+            return
+        url = self._r_wb_url.get().strip()
+        if not url:
+            messagebox.showwarning(
+                '缺少地址', '请先填写工作台地址。', parent=self.root
+            )
+            return
+        self._r_wb_status.configure(
+            text='正在连接工作台获取证书指纹…', text_color=C_PRIMARY
+        )
+
+        def done(ok: bool, res: object) -> None:
+            if not ok:
+                self._r_wb_status.configure(
+                    text=f'❌ {res}', text_color=C_DANGER
+                )
+                return
+            self._r_wb_pin.set(str(res))
+            self._r_wb_status.configure(
+                text='✅ 已获取证书指纹，请核对后保存设置',
+                text_color=C_SUCCESS,
+            )
+
+        self._run_async(
+            lambda: self.daemon.mail.fetch_workbench_cert_fingerprint(url),
+            done,
+        )
 
     def _test_workbench_trigger(self) -> None:
         if not self._ensure_network_allowed('测试触发工作台日志'):

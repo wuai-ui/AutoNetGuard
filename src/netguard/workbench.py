@@ -19,6 +19,7 @@ import hashlib
 import http.client
 import json
 import random
+import re
 import ssl
 import time
 import urllib.parse
@@ -45,9 +46,22 @@ class WorkbenchError(Exception):
     """工作台登录或触发失败。"""
 
 
-def _ssl_context() -> ssl.SSLContext:
-    # 公司内网工作台使用自签名证书，仅访问配置的内网地址。
-    return ssl._create_unverified_context()
+class WorkbenchAuthError(WorkbenchError):
+    """工作台账号/密码认证失败（用于限制重试，避免账号被锁定）。"""
+
+
+def _normalize_pin(value: str) -> str:
+    pin = re.sub(r'[^0-9a-fA-F]', '', value or '').lower()
+    if pin and (len(pin) != 64):
+        raise WorkbenchError('证书指纹必须是 64 位 SHA-256 十六进制')
+    return pin
+
+
+def _ssl_context(cert_pin: str) -> ssl.SSLContext:
+    """有指纹时先放行握手再做指纹校验；无指纹时使用系统信任链校验。"""
+    if cert_pin:
+        return ssl._create_unverified_context()
+    return ssl.create_default_context()
 
 
 def _http_json(
@@ -57,7 +71,9 @@ def _http_json(
     body: Optional[object] = None,
     headers: Optional[dict] = None,
     timeout: int = 25,
+    cert_pin: str = '',
 ) -> object:
+    pin = _normalize_pin(cert_pin)
     data = None
     if body is not None:
         data = json.dumps(body, ensure_ascii=False).encode('utf-8')
@@ -73,21 +89,26 @@ def _http_json(
         request_headers.update(headers)
 
     parts = urllib.parse.urlsplit(url)
-    if parts.scheme not in ('http', 'https'):
-        raise WorkbenchError('工作台地址必须是 http/https')
-    connection_class = (
-        http.client.HTTPSConnection
-        if parts.scheme == 'https'
-        else http.client.HTTPConnection
-    )
-    kwargs = {'timeout': timeout}
-    if parts.scheme == 'https':
-        kwargs['context'] = _ssl_context()
+    if parts.scheme != 'https':
+        raise WorkbenchError('为保护账号密码，工作台地址必须使用 https')
+    kwargs = {'timeout': timeout, 'context': _ssl_context(pin)}
     path = parts.path or '/'
     if parts.query:
         path += '?' + parts.query
-    connection = connection_class(parts.hostname, parts.port, **kwargs)
+    connection = http.client.HTTPSConnection(
+        parts.hostname, parts.port, **kwargs
+    )
     try:
+        # 先完成 TLS 握手并校验证书指纹，再发送任何账号/密码数据
+        connection.connect()
+        if pin:
+            der = connection.sock.getpeercert(binary_form=True)
+            actual = hashlib.sha256(der or b'').hexdigest()
+            if actual != pin:
+                raise WorkbenchError(
+                    '工作台证书指纹不匹配：'
+                    f'当前 {actual[:16]}… 与配置 {pin[:16]}… 不一致，已拒绝连接'
+                )
         connection.request(
             method, path, body=data, headers=request_headers
         )
@@ -160,40 +181,66 @@ def _signed_headers(access_token: str, user_id: str) -> dict:
     }
 
 
-def _login(base_url: str, username: str, password: str) -> tuple[str, str]:
-    code_data = _http_json(base_url + '/lowcode-service/v1/user/code')
+def _login(
+    base_url: str,
+    username: str,
+    password: str,
+    cert_pin: str = '',
+) -> tuple[str, str]:
+    code_data = _http_json(
+        base_url + '/lowcode-service/v1/user/code',
+        cert_pin=cert_pin,
+    )
     if not isinstance(code_data, dict):
         raise WorkbenchError('验证码接口返回异常')
     captcha = str(code_data.get('text') or '').strip()
     if not captcha:
         raise WorkbenchError('验证码接口未返回可用验证码')
-    login_data = _http_json(
-        base_url + '/lowcode-service/v1/user/login',
-        method='POST',
-        body={
-            'username': username,
-            'password': _encrypt_password(password),
-            'code': captcha,
-        },
-        headers={
-            'Origin': base_url,
-            'Referer': base_url + '/login',
-        },
-    )
+    try:
+        login_data = _http_json(
+            base_url + '/lowcode-service/v1/user/login',
+            method='POST',
+            body={
+                'username': username,
+                'password': _encrypt_password(password),
+                'code': captcha,
+            },
+            headers={
+                'Origin': base_url,
+                'Referer': base_url + '/login',
+            },
+            cert_pin=cert_pin,
+        )
+    except WorkbenchError as exc:
+        text = str(exc)
+        if any(
+            code in text
+            for code in ('HTTP 400', 'HTTP 401', 'HTTP 403')
+        ):
+            raise WorkbenchAuthError(
+                f'工作台登录失败: {text}'
+            ) from exc
+        raise
     if not isinstance(login_data, dict):
-        raise WorkbenchError('登录接口返回异常')
+        raise WorkbenchAuthError('登录接口返回异常')
     token = str(login_data.get('accessToken') or '').strip()
     user_id = str(login_data.get('user_id') or '').strip()
     if not token or not user_id:
         message = str(login_data.get('message') or '用户名或密码错误')
-        raise WorkbenchError(f'工作台登录失败: {message}')
+        raise WorkbenchAuthError(f'工作台登录失败: {message}')
     return token, user_id
 
 
-def _find_app(base_url: str, access_token: str, user_id: str) -> str:
+def _find_app(
+    base_url: str,
+    access_token: str,
+    user_id: str,
+    cert_pin: str = '',
+) -> str:
     apps = _http_json(
         base_url + '/lowcode-service/v1/workbench/apps',
         headers=_signed_headers(access_token, user_id),
+        cert_pin=cert_pin,
     )
     if not isinstance(apps, list) or not apps:
         raise WorkbenchError('工作台应用列表为空')
@@ -212,11 +259,16 @@ def _find_app(base_url: str, access_token: str, user_id: str) -> str:
 
 
 def _find_table_widget(
-    base_url: str, access_token: str, user_id: str, app_id: str
+    base_url: str,
+    access_token: str,
+    user_id: str,
+    app_id: str,
+    cert_pin: str = '',
 ) -> tuple[dict, dict]:
     menu = _http_json(
         base_url + f'/lowcode-service/v1/app/{app_id}/menu/get',
         headers=_signed_headers(access_token, user_id),
+        cert_pin=cert_pin,
     )
     if not isinstance(menu, dict):
         raise WorkbenchError('工作台菜单返回异常')
@@ -311,22 +363,28 @@ def trigger_work_log(
     *,
     day: Optional[dt.date] = None,
     timeout: int = 25,
+    cert_pin: str = '',
 ) -> dict:
     """登录工作台并触发一次「筛选」，让机器人把当日日志发到本人邮箱。"""
     base = (base_url or DEFAULT_WORKBENCH_BASE_URL).strip().rstrip('/')
     username = (username or '').strip()
     email = (email or '').strip()
+    pin = _normalize_pin(cert_pin)
     if not base:
         raise WorkbenchError('未配置工作台地址')
+    if not base.startswith('https://'):
+        raise WorkbenchError('为保护账号密码，工作台地址必须使用 https')
     if not username or not password:
         raise WorkbenchError('未配置工作台账号或密码')
     if not email:
         raise WorkbenchError('未配置日志接收邮箱')
     target_day = day or dt.date.today()
 
-    token, user_id = _login(base, username, password)
-    app_id = _find_app(base, token, user_id)
-    entry, table = _find_table_widget(base, token, user_id, app_id)
+    token, user_id = _login(base, username, password, cert_pin=pin)
+    app_id = _find_app(base, token, user_id, cert_pin=pin)
+    entry, table = _find_table_widget(
+        base, token, user_id, app_id, cert_pin=pin
+    )
     payload = build_query_payload(entry, table, email, target_day)
     response = _http_json(
         base + f'/lowcode-service/v1/app/{app_id}/dash/queryDashViewData',
@@ -334,6 +392,7 @@ def trigger_work_log(
         body=payload,
         headers=_signed_headers(token, user_id),
         timeout=timeout,
+        cert_pin=pin,
     )
 
     message = ''
@@ -361,10 +420,41 @@ def trigger_work_log(
     return result
 
 
+def fetch_cert_fingerprint(base_url: str, *, timeout: int = 20) -> str:
+    """连接工作台并返回服务器证书 SHA-256 指纹（不发送账号密码）。"""
+    base = (base_url or '').strip().rstrip('/')
+    if not base.startswith('https://'):
+        raise WorkbenchError('工作台地址必须使用 https')
+    parts = urllib.parse.urlsplit(base)
+    connection = http.client.HTTPSConnection(
+        parts.hostname,
+        parts.port,
+        timeout=timeout,
+        context=ssl._create_unverified_context(),
+    )
+    try:
+        connection.connect()
+        der = connection.sock.getpeercert(binary_form=True)
+        if not der:
+            raise WorkbenchError('无法读取工作台证书')
+        return hashlib.sha256(der).hexdigest()
+    except WorkbenchError:
+        raise
+    except Exception as exc:
+        raise WorkbenchError(f'获取工作台证书失败: {exc}') from exc
+    finally:
+        try:
+            connection.close()
+        except Exception:
+            pass
+
+
 __all__ = [
     'DEFAULT_WORKBENCH_BASE_URL',
     'DEFAULT_WORKBENCH_TRIGGER_MINUTES',
+    'WorkbenchAuthError',
     'WorkbenchError',
     'build_query_payload',
+    'fetch_cert_fingerprint',
     'trigger_work_log',
 ]

@@ -21,6 +21,7 @@ from typing import Optional
 
 from .logging_utils import log
 from .paths import REPORT_HISTORY_FILE
+from .secret_store import decode_from_storage, encode_for_storage
 from .work_summary import extract_email_body, parse_summary_date_strict
 
 _RE_PREFIX_RE = re.compile(r'(?i)^\s*(?:re|fw|fwd|回复|转发)\s*[:：]\s*')
@@ -224,7 +225,11 @@ class ReportHistoryStore:
         if not self.path.exists():
             return
         try:
-            data = json.loads(self.path.read_text(encoding='utf-8'))
+            raw_text = self.path.read_text(encoding='utf-8')
+            text = decode_from_storage(
+                raw_text, 'AutoNetGuard Report History'
+            )
+            data = json.loads(text)
         except Exception as exc:
             log(f'读取历史日报失败: {exc}')
             return
@@ -302,16 +307,21 @@ class ReportHistoryStore:
             try:
                 self.path.parent.mkdir(parents=True, exist_ok=True)
                 temp = self.path.with_name(self.path.name + '.tmp')
-                temp.write_text(
+                content = encode_for_storage(
                     json.dumps(payload, ensure_ascii=False, indent=2),
-                    encoding='utf-8',
+                    'AutoNetGuard Report History',
                 )
+                temp.write_text(content, encoding='utf-8')
                 os.replace(temp, self.path)
             except Exception as exc:
                 log(f'保存历史日报失败: {exc}')
 
     def upsert(
-        self, record: HistoryRecord, *, prefer_existing_auto: bool = False
+        self,
+        record: HistoryRecord,
+        *,
+        prefer_existing_auto: bool = False,
+        persist: bool = True,
     ) -> bool:
         """写入或更新一条历史记录，返回是否实际新增/更新。"""
         with self._lock:
@@ -337,7 +347,8 @@ class ReportHistoryStore:
                 ):
                     return False
             self.records[record.key] = replace(record)
-            self.save()
+            if persist:
+                self.save()
             return True
 
     def mark_synced_now(self) -> str:
