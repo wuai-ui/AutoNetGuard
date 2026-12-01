@@ -5,6 +5,11 @@
 > 源码仓库：`D:\AutoNetGuard`（GitHub：`zfstorm/AutoNetGuard`）  
 > 运行形态：Windows 现代化多页面托盘应用（CustomTkinter + pystray），管理员权限，单实例  
 > 隐私声明：本文档与源码仓库**不包含任何真实邮箱账号、授权码、同事名单或个人日报内容**；真实运行配置仅保存在本机运行目录并已全部纳入 `.gitignore`。
+>
+> 快速交接与运维手册：[HANDOVER.md](HANDOVER.md)  
+> 踩坑与经验清单：[PITFALLS.md](PITFALLS.md)  
+> 工作台接口逆向：[WORKBENCH_INTEGRATION.md](WORKBENCH_INTEGRATION.md)  
+> 安全加固与回滚：[SECURITY.md](SECURITY.md)
 
 ---
 

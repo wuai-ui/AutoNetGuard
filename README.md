@@ -5,6 +5,8 @@
 一款轻量、高颜值、注重零误发安全的 Windows 桌面守护工具：把**定时开关网卡**、**早/晚报定时排期**、**傍晚工时草稿自动提取发送**、**历史日报本地归档**与**中国法定节假日/调休跳过**融于一个现代化多页面工作台。
 
 > 完整开发交接手册、架构细节与开发过程踩坑复盘见：[PROJECT_STATUS.md](PROJECT_STATUS.md)  
+> 快速交接、部署运维与故障排查见：[HANDOVER.md](HANDOVER.md)  
+> 全量踩坑与经验清单见：[PITFALLS.md](PITFALLS.md)  
 > 公司工作台日志自动触发的接口逆向与集成记录见：[WORKBENCH_INTEGRATION.md](WORKBENCH_INTEGRATION.md)  
 > 安全防护现状、加固措施与剩余 IT 事项见：[SECURITY.md](SECURITY.md)
 
@@ -79,6 +81,19 @@
 | **3. 严格当日日期校验** | 晚报扫描只认主题中明确包含今日 `YYYY-MM-DD` 的草稿；早晚报默认槽位禁止跨天补发历史遗留邮件 |
 | **4. 正文质量硬校验** | 发送前校验非空长度、无残留 HTML 标签/`&nbsp;` 与正文结构，不合格宁可拦截弹红框告警，绝不发垃圾内容 |
 | **5. 凭证 DPAPI 加密** | 邮箱授权码/客户端专用密码与工作台密码均使用 Windows DPAPI 加密保存，仅当前 Windows 用户可解密，且所有运行文件均已加入 `.gitignore` |
+
+---
+
+## 🛡️ 安全加固（v2.2.7）
+
+- **工作台强制 HTTPS + 证书 SHA-256 指纹校验**：每次请求先校验证书再发送账号密码；设置页可一键获取当前证书指纹；
+- **认证失败上限**：工作台连续认证失败 3 次当天停止重试，避免公司账号被锁定；
+- **敏感数据加密**：历史日报与定时邮件正文使用 DPAPI 整文件加密；远程控制命令 token 同样 DPAPI 加密；
+- **传输安全**：SMTP/IMAP 启用账号密码时禁止 `none` 明文模式；
+- **日志脱敏**：发送日志只保留「首个收件人 等 N 人」，不落完整领导名单；
+- **运行目录 ACL**：`D:\ACE\AutoNetGuard` 等目录仅 Administrators/SYSTEM 可写，防止普通本地账号替换 exe 或篡改配置。
+
+完整说明与剩余事项见 [SECURITY.md](SECURITY.md)。
 
 ---
 
@@ -165,4 +180,8 @@ python -m PyInstaller --noconfirm --clean --onefile --windowed `
 
 ## 🔐 数据与隐私说明
 
-运行过程中在程序同目录自动生成的 `mail.ini`、`mail_state.json`、`state.json`、`scheduled_mails.json`、`report_history.json`、`guard.log` 均已加入 `.gitignore`，不会进入版本控制；日志自动只保留最近 30 天并每行带时间戳。
+- 运行过程中在程序同目录自动生成的 `mail.ini`、`mail_state.json`、`state.json`、`scheduled_mails.json`、`report_history.json`、`guard.log` 均已加入 `.gitignore`，不会进入版本控制；
+- `mail.ini` 中的邮箱授权码、工作台密码、远程控制 token 使用 **Windows DPAPI** 加密；
+- `scheduled_mails.json` 与 `report_history.json` 自 v2.2.7 起使用 **DPAPI 整文件加密**，与当前 Windows 用户绑定，换机/换用户无法直接读取；回滚或排查可用 `tools/decrypt_local_data.py` 临时解密；
+- 运行目录 ACL 已收紧到 Administrators/SYSTEM，普通本地账号无法读取或修改；
+- 日志自动只保留最近 30 天并每行带时间戳，发送日志不记录完整收件人列表。
