@@ -1575,7 +1575,7 @@ class MainWindow:
             row=2, column=0, sticky='nsew', padx=22, pady=(0, 18)
         )
         prev_card.grid_columnconfigure(0, weight=1)
-        prev_card.grid_rowconfigure(2, weight=1)
+        prev_card.grid_rowconfigure(3, weight=1)
 
         btn_row = ctk.CTkFrame(prev_card, fg_color='transparent')
         btn_row.grid(row=0, column=0, sticky='ew', padx=16, pady=(14, 6))
@@ -1607,6 +1607,16 @@ class MainWindow:
             hover_color='#047857',
             command=lambda: self._manual_pull_summary(True),
         ).pack(side='left', padx=(8, 0))
+        ctk.CTkButton(
+            btn_row,
+            text='⚡ 触发工作台日志',
+            font=(_FONT, 12),
+            height=34,
+            fg_color=C_WARN_BG,
+            hover_color='#FDE68A',
+            text_color=C_WARN,
+            command=self._manual_workbench_trigger,
+        ).pack(side='left', padx=(8, 0))
 
         self._sum_op_status = ctk.CTkLabel(
             prev_card,
@@ -1618,6 +1628,17 @@ class MainWindow:
             row=1, column=0, sticky='w', padx=16, pady=(0, 6)
         )
 
+        self._sum_wb_status = ctk.CTkLabel(
+            prev_card,
+            text='',
+            font=(_FONT, 11),
+            text_color=C_MUTED,
+            anchor='w',
+        )
+        self._sum_wb_status.grid(
+            row=2, column=0, sticky='w', padx=16, pady=(0, 6)
+        )
+
         self._sum_preview_box = ctk.CTkTextbox(
             prev_card,
             font=(_FONT, 12),
@@ -1627,7 +1648,7 @@ class MainWindow:
             corner_radius=8,
         )
         self._sum_preview_box.grid(
-            row=2, column=0, sticky='nsew', padx=16, pady=(0, 16)
+            row=3, column=0, sticky='nsew', padx=16, pady=(0, 16)
         )
 
     def _refresh_summary_page(self) -> None:
@@ -1647,6 +1668,32 @@ class MainWindow:
                 text=info['detail'],
                 text_color=color_map.get(info['status'], C_MUTED),
             )
+
+        wb = self.daemon.mail.get_workbench_status()
+        if not wb['enabled']:
+            text = (
+                '工作台自动触发：未启用'
+                '（可在「系统设置 → 日报扫描与提醒规则」开启）'
+            )
+            color = C_MUTED
+        elif not wb['configured']:
+            text = '工作台自动触发：已启用，但账号/密码/接收邮箱未配置完整'
+            color = C_WARN
+        else:
+            state_txt = '今日已触发' if wb['triggered_today'] else '今日待触发'
+            detail = ''
+            if wb['last_result']:
+                detail = (
+                    f' ｜ 最近：{wb["last_result_at"]} {wb["last_result"]}'
+                )
+            text = (
+                f'工作台自动触发：{wb["trigger_time"]} 自动「筛选」'
+                f' ｜ {state_txt}{detail}'
+            )
+            color = (
+                C_SUCCESS if wb['triggered_today'] else C_PRIMARY
+            )
+        self._sum_wb_status.configure(text=text, text_color=color)
 
     def _preview_latest_summary(self) -> None:
         cfg = self.daemon.mail.snapshot_config()
@@ -1682,6 +1729,36 @@ class MainWindow:
             lambda: self.daemon.mail.preview_latest_summary(cfg),
             done,
         )
+
+    def _manual_workbench_trigger(self) -> None:
+        if not messagebox.askyesno(
+            '触发工作台日志邮件',
+            '将登录公司工作台并触发一次「筛选」，把今日工作日志发送到本人邮箱，'
+            '随后 3 次扫描即可正常提取。\n\n'
+            '该操作只发本人邮箱，不影响晚报每日限发 1 次的硬锁。是否继续？',
+            parent=self.root,
+        ):
+            return
+        self._sum_op_status.configure(
+            text='正在登录工作台并触发「筛选」，请稍候…',
+            text_color=C_PRIMARY,
+        )
+
+        def done(ok: bool, res: object) -> None:
+            if not ok:
+                self._sum_op_status.configure(
+                    text=f'❌ 工作台触发失败：{res}',
+                    text_color=C_DANGER,
+                )
+                return
+            info = res if isinstance(res, dict) else {}
+            self._sum_op_status.configure(
+                text=f'✅ {info.get("message") or "工作台日志已触发"}',
+                text_color=C_SUCCESS,
+            )
+            self._refresh_summary_page()
+
+        self._run_async(self.daemon.mail.trigger_workbench_now, done)
 
     def _manual_pull_summary(self, send_now: bool) -> None:
         if send_now:
@@ -3090,6 +3167,12 @@ class MainWindow:
         self._r_notify_to = tk.StringVar(value='')
         self._r_notify_warn = tk.BooleanVar(value=False)
         self._r_imap_cmd_en = tk.BooleanVar(value=False)
+        self._r_wb_en = tk.BooleanVar(value=False)
+        self._r_wb_url = tk.StringVar(value='')
+        self._r_wb_user = tk.StringVar(value='')
+        self._r_wb_pwd = tk.StringVar(value='')
+        self._r_wb_email = tk.StringVar(value='')
+        self._r_wb_min = tk.StringVar(value='2')
 
         ctk.CTkCheckBox(
             rule_scroll,
@@ -3139,6 +3222,73 @@ class MainWindow:
             hint='留空仅发给本人发件邮箱，与领导列表物理隔离',
         )
 
+        ctk.CTkCheckBox(
+            rule_scroll,
+            text=(
+                '启用工作台「日志生成机器人」自动触发'
+                '（每个工作日首次扫描前自动点击一次「筛选」）'
+            ),
+            variable=self._r_wb_en,
+            font=(_FONT, 12, 'bold'),
+        ).grid(row=14, column=0, columnspan=2, sticky='w', pady=(14, 4))
+
+        _row_entry(
+            rule_scroll,
+            15,
+            '工作台地址：',
+            self._r_wb_url,
+            300,
+            hint='如 https://<公司工作台地址>:<端口>',
+        )
+        _row_entry(rule_scroll, 16, '工作台账号：', self._r_wb_user, 200)
+        _row_entry(
+            rule_scroll,
+            17,
+            '工作台密码：',
+            self._r_wb_pwd,
+            240,
+            show='*',
+            hint='DPAPI 加密保存；留空则保持不变',
+        )
+        _row_entry(
+            rule_scroll,
+            18,
+            '日志接收邮箱：',
+            self._r_wb_email,
+            300,
+            hint='留空则使用 SMTP 邮箱账号；绝不使用汇报收件人列表',
+        )
+        _row_entry(
+            rule_scroll,
+            19,
+            '提前触发分钟：',
+            self._r_wb_min,
+            100,
+            hint='默认 2 分钟（即首次扫描前 2 分钟）',
+        )
+
+        wb_bar = ctk.CTkFrame(rule_scroll, fg_color='transparent')
+        wb_bar.grid(row=20, column=0, columnspan=2, sticky='ew', pady=(6, 4))
+        ctk.CTkButton(
+            wb_bar,
+            text='⚡ 测试触发工作台日志（只发本人邮箱）',
+            font=(_FONT, 12),
+            height=32,
+            fg_color=C_WARN_BG,
+            hover_color='#FDE68A',
+            text_color=C_WARN,
+            command=self._test_workbench_trigger,
+        ).pack(side='left')
+        self._r_wb_status = ctk.CTkLabel(
+            wb_bar,
+            text='',
+            font=(_FONT, 11),
+            text_color=C_MUTED,
+            wraplength=520,
+            justify='left',
+        )
+        self._r_wb_status.pack(side='left', padx=10)
+
         ctk.CTkButton(
             rule_scroll,
             text='💾 保存扫描与提醒规则',
@@ -3146,7 +3296,7 @@ class MainWindow:
             height=36,
             fg_color=C_PRIMARY,
             command=self._save_mail_settings,
-        ).grid(row=14, column=0, columnspan=2, sticky='w', pady=(14, 6))
+        ).grid(row=21, column=0, columnspan=2, sticky='w', pady=(14, 6))
 
     def _apply_provider_preset(self, choice: str) -> None:
         preset = PROVIDERS.get(choice, {})
@@ -3212,6 +3362,12 @@ class MainWindow:
         self._r_custom_off.set(mc.custom_off_days)
         self._r_custom_work.set(mc.custom_work_days)
         self._r_notify_to.set(mc.notify_to)
+        self._r_wb_en.set(mc.workbench_enabled)
+        self._r_wb_url.set(mc.workbench_base_url)
+        self._r_wb_user.set(mc.workbench_username)
+        self._r_wb_pwd.set('')
+        self._r_wb_email.set(mc.workbench_email)
+        self._r_wb_min.set(str(mc.workbench_trigger_minutes))
 
     def _toggle_autostart_setting(self) -> None:
         self.daemon.toggle_autostart()
@@ -3285,6 +3441,15 @@ class MainWindow:
             summary_before_disable_minutes=max(
                 1, min(60, _int_or(self._r_before_dis.get(), 10))
             ),
+            workbench_enabled=bool(self._r_wb_en.get()),
+            workbench_base_url=(
+                self._r_wb_url.get().strip()
+            ),
+            workbench_username=self._r_wb_user.get().strip(),
+            workbench_email=self._r_wb_email.get().strip(),
+            workbench_trigger_minutes=max(
+                1, min(60, _int_or(self._r_wb_min.get(), 2))
+            ),
             plan_remind_time=normalize_hhmm(
                 self._r_remind_time.get(), '16:00'
             ),
@@ -3306,9 +3471,14 @@ class MainWindow:
             return
         cfg = self._collect_mail_config()
         pwd_raw = self._m_pwd.get().strip()
+        wb_pwd_raw = self._r_wb_pwd.get().strip()
         self.daemon.mail.update_config(
-            cfg, pwd_raw if pwd_raw else None, None
+            cfg,
+            pwd_raw if pwd_raw else None,
+            None,
+            workbench_password=wb_pwd_raw if wb_pwd_raw else None,
         )
+        self._r_wb_pwd.set('')
         # 同步自定义休假/上班日期到网卡定时配置，填写一次两边同时生效
         with self.daemon._lock:
             self.daemon.config.custom_off_days = cfg.custom_off_days
@@ -3326,6 +3496,43 @@ class MainWindow:
         )
         self._m_pwd.set('')
         messagebox.showinfo('已保存', '邮箱与扫描规则设置已立即生效。', parent=self.root)
+
+    def _test_workbench_trigger(self) -> None:
+        if not messagebox.askyesno(
+            '测试工作台日志触发',
+            '将登录公司工作台并触发一次「筛选」，把今日工作日志发送到本人邮箱。\n'
+            '该操作不会使用汇报收件人列表，也不影响晚报每日限发 1 次的硬锁。\n\n'
+            '是否继续？',
+            parent=self.root,
+        ):
+            return
+        cfg = self._collect_mail_config()
+        wb_pwd_raw = self._r_wb_pwd.get().strip()
+        self.daemon.mail.update_config(
+            cfg,
+            None,
+            None,
+            workbench_password=wb_pwd_raw if wb_pwd_raw else None,
+        )
+        self._r_wb_pwd.set('')
+        self._r_wb_status.configure(
+            text='正在登录工作台并触发「筛选」，请稍候…',
+            text_color=C_PRIMARY,
+        )
+
+        def done(ok: bool, res: object) -> None:
+            if not ok:
+                self._r_wb_status.configure(
+                    text=f'❌ 触发失败：{res}', text_color=C_DANGER
+                )
+                return
+            info = res if isinstance(res, dict) else {}
+            self._r_wb_status.configure(
+                text=f'✅ {info.get("message") or "已触发"}',
+                text_color=C_SUCCESS,
+            )
+
+        self._run_async(self.daemon.mail.trigger_workbench_now, done)
 
     def _test_smtp_safe(self) -> None:
         cfg = replace(self._collect_mail_config(), smtp_enabled=True)

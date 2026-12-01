@@ -1,10 +1,19 @@
 ﻿# 🛡️ AutoNetGuard
 
-**Windows 智能网卡定时守护 & 自动化早晚报桌面工作台**（`v2.2.2`）
+**Windows 智能网卡定时守护 & 自动化早晚报桌面工作台**（`v2.2.3`）
 
 一款轻量、高颜值、注重零误发安全的 Windows 桌面守护工具：把**定时开关网卡**、**早/晚报定时排期**、**傍晚工时草稿自动提取发送**、**历史日报本地归档**与**中国法定节假日/调休跳过**融于一个现代化多页面工作台。
 
-> 完整开发交接手册、架构细节与开发过程踩坑复盘见：[PROJECT_STATUS.md](PROJECT_STATUS.md)
+> 完整开发交接手册、架构细节与开发过程踩坑复盘见：[PROJECT_STATUS.md](PROJECT_STATUS.md)  
+> 公司工作台日志自动触发的接口逆向与集成记录见：[WORKBENCH_INTEGRATION.md](WORKBENCH_INTEGRATION.md)
+
+---
+
+## 🆕 最近更新
+
+- **v2.2.3（2026-12-01）**：新增**工作台日志机器人自动触发**。每个工作日首次扫描前 2 分钟自动登录公司工作台并触发一次「筛选」，把当日工作日志发到本人邮箱；设置页可配置账号（DPAPI 加密）并手动测试，日报扫描页显示触发状态。
+- **v2.2.2（2026-11-30）**：历史日报改为 **20 天/页分页 + 缓存**，每天 08:00 自动刷新一次；晚报改为按**正文首行日期**归档，并自动修正历史错位数据。
+- **v2.2.1（2026-11-30）**：历史日报支持全量同步邮箱「已发送」、多选范围快捷勾选与 Markdown / 纯文本导出。
 
 ---
 
@@ -22,6 +31,7 @@
 - **优先级高于自动扫描**：只要在「定时计划」中提前手写了当天晚报，傍晚自动扫描会**直接跳过**，绝不覆盖你手写的内容。
 
 ### 3. 📨 晚报自动扫描（傍晚精准 3 次，零全天轮询）
+- **自动触发工作台日志**：公司工时系统不会自动发邮件，必须先在工作台点一次「筛选」。开启后每个工作日在首次扫描前 **2 分钟**自动登录公司工作台并触发一次「筛选」，把当日工作日志发到**本人邮箱**；失败每 3 分钟自动重试，状态可在「晚报自动扫描」页查看，也可随时手动点击「⚡ 触发工作台日志」。
 - 白天零 IMAP 连接，仅在傍晚 **3 个精准时间点**各只读扫描 1 次收件箱：
   1. **第 1 次**：默认 `18:30`
   2. **第 2 次**：第 1 次后 `10 分钟`（`18:40`）
@@ -60,7 +70,7 @@
 | **2. 通知与汇报收件人隔离** | 自测邮件和断网/开网系统告警强制只发给本人邮箱或独立 `notify_to`，**绝不混发给汇报收件人列表** |
 | **3. 严格当日日期校验** | 晚报扫描只认主题中明确包含今日 `YYYY-MM-DD` 的草稿；早晚报默认槽位禁止跨天补发历史遗留邮件 |
 | **4. 正文质量硬校验** | 发送前校验非空长度、无残留 HTML 标签/`&nbsp;` 与正文结构，不合格宁可拦截弹红框告警，绝不发垃圾内容 |
-| **5. 凭证 DPAPI 加密** | 邮箱授权码/客户端专用密码使用 Windows DPAPI 加密保存，仅当前 Windows 用户可解密，且所有运行文件均已加入 `.gitignore` |
+| **5. 凭证 DPAPI 加密** | 邮箱授权码/客户端专用密码与工作台密码均使用 Windows DPAPI 加密保存，仅当前 Windows 用户可解密，且所有运行文件均已加入 `.gitignore` |
 
 ---
 
@@ -90,7 +100,8 @@ flowchart LR
 3. 进入 **「⚙️ 系统设置」**：
    - 在 **「网络定时与开机自启」** 配置每日断网/开网时间与开机自启；
    - 在 **「邮箱账号与收件人」** 选择服务商，填入账号、**客户端专用密码 / 授权码**（非网页登录密码）与汇报收件人，点击 **「发测试邮件给自己」** 验证连通；
-   - 在 **「日报扫描与提醒规则」** 按需调整 3 次扫描时间、发件人过滤、主题模板及自定义年假/加班日期。
+   - 在 **「日报扫描与提醒规则」** 按需调整 3 次扫描时间、发件人过滤、主题模板及自定义年假/加班日期；
+   - 如需自动触发公司工作台日志：在同一页填写 **工作台地址 / 账号 / 密码 / 日志接收邮箱**，勾选「启用工作台自动触发」并保存，可先点 **「⚡ 测试触发工作台日志」** 验证（密码同样 DPAPI 加密保存）。
 
 > **关于腾讯企业邮箱 / QQ 邮箱 / 网易邮箱**：请先在网页邮箱设置中开启 `IMAP/SMTP` 服务，并开启微信安全登录生成 **16 位客户端专用密码（授权码）** 后填入程序。
 
@@ -103,7 +114,7 @@ flowchart LR
 - Python 3.10+（开发环境 Python 3.14）
 
 ```powershell
-pip install customtkinter pillow pystray pywin32 pyinstaller
+pip install customtkinter pillow pystray pywin32 pycryptodome pyinstaller
 ```
 
 ### 源码启动与自检
@@ -116,13 +127,14 @@ python src/auto_net_guard.py --show
 python src/auto_net_guard.py --check
 ```
 
-### 运行全量测试（61 个单元测试 + 主界面冒烟测试）
+### 运行全量测试（70 个单元测试 + 主界面冒烟测试）
 
 ```powershell
 python tests/test_scheduler.py
 python tests/test_mail.py
 python tests/test_scheduled_mail.py
 python tests/test_work_summary.py
+python tests/test_workbench.py
 python tests/smoke_main_window.py
 ```
 
@@ -136,6 +148,8 @@ python -m PyInstaller --noconfirm --clean --onefile --windowed `
   --hidden-import pystray._win32 `
   --hidden-import PIL._tkinter_finder `
   --hidden-import win32crypt `
+  --hidden-import Crypto.Cipher.AES `
+  --hidden-import Crypto.Util.Padding `
   src/auto_net_guard.py
 ```
 

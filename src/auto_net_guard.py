@@ -55,8 +55,13 @@ def _run_check() -> int:
         from netguard import daemon as daemon_module  # noqa: F401
         from netguard import main_window as main_window_module  # noqa: F401
         from netguard import tray as tray_module  # noqa: F401
+        from netguard import workbench as workbench_module  # noqa: F401
 
         lines.append('netguard.daemon / tray / main_window / alerts: OK')
+
+        from Crypto.Cipher import AES  # noqa: F401
+
+        lines.append('pycryptodome (工作台密码加密): OK')
 
         from netguard.adapters import get_physical_adapters
         from netguard.config import load_config

@@ -1,7 +1,7 @@
 # AutoNetGuard 开发交接文档与全过程复盘
 
-> 最后更新：2026-11-30  
-> 当前版本：`2.2.2`  
+> 最后更新：2026-12-01  
+> 当前版本：`2.2.3`  
 > 源码仓库：`D:\AutoNetGuard`（GitHub：`zfstorm/AutoNetGuard`）  
 > 运行形态：Windows 现代化多页面托盘应用（CustomTkinter + pystray），管理员权限，单实例  
 > 隐私声明：本文档与源码仓库**不包含任何真实邮箱账号、授权码、同事名单或个人日报内容**；真实运行配置仅保存在本机运行目录并已全部纳入 `.gitignore`。
@@ -14,7 +14,7 @@ AutoNetGuard 最初只是一个「每晚定时禁用网卡」的单文件小脚�
 
 - **网络守护**：每日精确到分钟自动断网/开网、单次临时定时、休眠/关机补执行、同一时刻多动作「最晚动作优先」、断网前预警、开机自启。
 - **定时计划（优先级最高）**：按未来工作日排序的早报/晚报提前写信系统；若已手写某天晚报，自动跳过当晚扫描、绝不覆盖。
-- **晚报自动扫描（精准 3 次）**：白天 0 轮询，仅在傍晚 `18:30`、`18:40`（+10 分钟）、`断网前 10 分钟`（动态联动）各只读扫描 1 次收件箱，提取公司工时系统草稿并自动发送；3 次未扫到则触发右下角常驻不自动消失弹窗（跨夜持久化至下个工作日）。
+- **晚报自动扫描（精准 3 次）**：白天 0 轮询，仅在傍晚 `18:30`、`18:40`（+10 分钟）、`断网前 10 分钟`（动态联动）各只读扫描 1 次收件箱，提取公司工时系统草稿并自动发送；3 次未扫到则触发右下角常驻不自动消失弹窗（跨夜持久化至下个工作日）。新增**工作台日志自动触发**：每个工作日在首次扫描前自动登录公司工作台触发一次「筛选」，把当日工作日志发到本人邮箱，无需再手动打开网页。
 - **历史日报本地归档**：自动收集本程序发出的早/晚报，并支持只读同步当前登录邮箱「已发送」文件夹，按日期倒序分页查看（20 天/页，首次进入查询、之后走缓存，每天 08:00 自动刷新一次）、关键字搜索与一键复制；晚报严格按正文首行日期归档，次日上午补发前一工作日晚报不会被错归到当天。
 - **中国法定节假日与调休离线日历**：内置 2026–2027 年国务院全部法定放假日与调休补班日 + 自定义年假/加班日，同时作用于**定时开关网卡**与**早报/晚报/提醒**。
 - **现代 7 页桌面主界面**：业务页面与低频设置页彻底分离，单持久 UI 线程零卡顿，关闭最小化到托盘 0ms 瞬开。
@@ -104,6 +104,20 @@ AutoNetGuard 最初只是一个「每晚定时禁用网卡」的单文件小脚�
   - 晚报归档日期改为 **正文首行日期 > 主题日期 > 发送日期**；`ReportHistoryStore` 加载时对旧的 `imap_sent` 晚报记录做一次保守自愈校正（仅当正文日期不晚于原归档日期），并在详情页提示「已按正文日期归档」；
   - 快捷范围勾选改为作用于当前查询结果的全部页，避免分页后只能勾选当前页。
 
+### 问题 12：工时系统不点「筛选」就不会发日志邮件，晚报扫描无草稿可扫
+- **现象**：在工时系统填写工作日志后并不会自动发邮件，必须打开公司苏打（Soda）工作台 `https://<公司工作台地址>/workbench/apps` 手动点击「筛选」，机器人才把当日日志发到本人邮箱；否则 AutoNetGuard 傍晚 3 次扫描全部落空。
+- **接口逆向结论**（[workbench.py](src/netguard/workbench.py)）：
+  1. `GET /lowcode-service/v1/user/code` 返回验证码 SVG，**同时把 4 位验证码明文放在 `text` 字段**（平台自身的安全缺陷，已在交接文档记录）；
+  2. 登录 `POST /lowcode-service/v1/user/login`，密码需 AES-128-CBC 加密（key=iv=`1234567890000000`，Hex 输出）；
+  3. 鉴权头为 `Authorization: Bearer <token>`、`User-ID`、`timestamp`、`X-Signature = md5(timestamp + "sodalowcode" + userId)`；**服务端对 timestamp 做一次性校验，每个请求必须重新生成签名头**（复用会导致第二个请求被 400 拒绝）；
+  4. 触发接口 `POST /lowcode-service/v1/app/{appId}/dash/queryDashViewData`，请求体带 `time__dynParam`（本地当天 00:00–次日 00:00 的 UTC ISO）与 `email__dynParam`（本人邮箱），后端数据源 `get_people_work_log` 执行发信；
+  5. 网关会拒绝 `python-requests`/`urllib` 的部分默认头组合，最终改用 `http.client` 精确控制请求头并模拟浏览器 UA。
+- **解决方案**：
+  - 新增 `netguard/workbench.py`：自动完成验证码登录 → 查应用/菜单/数据表 → 构造与前端「筛选」完全一致的请求；
+  - 每个工作日首次扫描前 `workbench_trigger_minutes`（默认 **2 分钟**，即 18:28）后台线程触发一次，持久化 `workbench_triggered_dates`；失败 3 分钟后重试，最后一轮扫描前 5 分钟停止；
+  - 铁律不变：今日晚报已发、定时计划已手写当日晚报、周末/节假日、非工作日一律跳过触发；触发邮件只发本人邮箱，绝不使用 `mail_to`；
+  - 工作台密码使用 Windows DPAPI 加密保存在 `mail.ini`；设置页新增账号/地址/邮箱/提前分钟与「⚡ 测试触发」按钮，日报扫描页显示触发状态与手动触发入口。
+
 ---
 
 ## 3. 系统架构与目录结构
@@ -139,7 +153,7 @@ D:\AutoNetGuard\
 ├─ src\
 │  ├─ auto_net_guard.py          # 程序入口、--check 自检、--show 立即打开主界面
 │  └─ netguard\
-│     ├─ __init__.py             # 版本号（2.2.2）、APP_NAME
+│     ├─ __init__.py             # 版本号（2.2.3）、APP_NAME
 │     ├─ paths.py                # 数据文件与日志路径统一管理
 │     ├─ logging_utils.py        # 每行时间戳日志、30 天自动滚动裁剪
 │     ├─ config.py               # GuardConfig / RuntimeState 读写与迁移
@@ -149,6 +163,7 @@ D:\AutoNetGuard\
 │     ├─ daemon.py               # 核心守护进程
 │     ├─ mail.py                 # SMTP/IMAP、DPAPI、每日限发1次硬锁、3次扫描、已发送同步
 │     ├─ work_summary.py         # 草稿 HTML 解析、段落剔除、质量校验、3次时间计算
+│     ├─ workbench.py            # 苏打工作台日志机器人自动触发（验证码登录/签名/筛选）
 │     ├─ scheduled_mail.py       # 定时计划数据模型与 JSON 持久化
 │     ├─ report_history.py       # 历史日报归档与「已发送」清洗分类
 │     ├─ alerts.py               # 右下角常驻不自动关闭提醒弹窗
@@ -163,6 +178,7 @@ D:\AutoNetGuard\
 │  ├─ test_mail.py               # 17 个 DPAPI、队列、命令、本地假 SMTP 测试
 │  ├─ test_scheduled_mail.py     # 7 个定时存储与发送状态流测试
 │  ├─ test_work_summary.py       # 14 个硬锁、3次扫描、优先级、节假日、历史清洗与日期校正测试
+│  ├─ test_workbench.py          # 9 个工作台触发、签名、调度门禁与配置往返测试
 │  ├─ smoke_main_window.py       # 7 页面主界面与右下角常驻弹窗冒烟测试
 │  └─ smoke_*.py                 # 守护进程/托盘/日志保留等冒烟测试
 └─ tools\
@@ -182,8 +198,8 @@ D:\AutoNetGuard\
 | --- | --- |
 | `config.ini` | 网卡选择、每日断网/开网时间、单次定时、节假日开关与自定义休假/加班 |
 | `state.json` | 网卡今日执行状态、暂停状态、由助手停用的网卡列表 |
-| `mail.ini` | SMTP/IMAP 服务器、账号、DPAPI 加密授权码、汇报收件人、3 次扫描与提醒规则 |
-| `mail_state.json` | **每日早/晚报已发日期硬锁账本**、3 次扫描进度、未关闭的跨夜日报告警、待发队列 |
+| `mail.ini` | SMTP/IMAP 服务器、账号、DPAPI 加密授权码、汇报收件人、3 次扫描与提醒规则、工作台账号与 DPAPI 加密密码 |
+| `mail_state.json` | **每日早/晚报已发日期硬锁账本**、3 次扫描进度、工作台日志触发账本与最近结果、未关闭的跨夜日报告警、待发队列 |
 | `scheduled_mails.json` | 未来排期中已填写的早报/晚报与自定义定时邮件 |
 | `report_history.json` | 本地归档的历史早报与晚报（含自动发送 + 邮箱「已发送」同步） |
 | `guard.log` | 运行日志（每行带时间戳，自动保留最近 30 天） |
@@ -192,13 +208,14 @@ D:\AutoNetGuard\
 
 ## 5. 测试、打包与部署命令速查
 
-### 5.1 全量自动化测试（61 个单元测试 + 冒烟 + 自检）
+### 5.1 全量自动化测试（70 个单元测试 + 冒烟 + 自检）
 
 ```powershell
 python tests/test_work_summary.py
 python tests/test_scheduler.py
 python tests/test_mail.py
 python tests/test_scheduled_mail.py
+python tests/test_workbench.py
 python tests/smoke_main_window.py
 python src/auto_net_guard.py --check
 ```
@@ -213,6 +230,8 @@ python -m PyInstaller --noconfirm --clean --onefile --windowed `
   --hidden-import pystray._win32 `
   --hidden-import PIL._tkinter_finder `
   --hidden-import win32crypt `
+  --hidden-import Crypto.Cipher.AES `
+  --hidden-import Crypto.Util.Padding `
   src/auto_net_guard.py
 
 Copy-Item -Force dist\AutoNetGuard.exe AutoNetGuard.exe

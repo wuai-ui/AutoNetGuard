@@ -67,6 +67,12 @@ from .work_summary import (
     validate_summary_body,
 )
 from .workdays import day_status, next_workday, parse_iso_date
+from .workbench import (
+    DEFAULT_WORKBENCH_BASE_URL,
+    DEFAULT_WORKBENCH_TRIGGER_MINUTES,
+    WorkbenchError,
+    trigger_work_log,
+)
 
 SECURITY_OPTIONS = ('ssl', 'starttls', 'none')
 MAX_OUTBOX = 50
@@ -178,6 +184,14 @@ class MailConfig:
         DEFAULT_SUMMARY_BEFORE_DISABLE_MINUTES
     )
 
+    # 工作台「日志生成机器人」自动触发（等价于手动点击一次「筛选」）
+    workbench_enabled: bool = False
+    workbench_base_url: str = DEFAULT_WORKBENCH_BASE_URL
+    workbench_username: str = ''
+    workbench_password_enc: str = ''
+    workbench_email: str = ''
+    workbench_trigger_minutes: int = DEFAULT_WORKBENCH_TRIGGER_MINUTES
+
     # 早报库存与提醒
     plan_remind_time: str = DEFAULT_PLAN_REMIND_TIME
     plan_min_stock_days: int = DEFAULT_PLAN_MIN_STOCK_DAYS
@@ -206,6 +220,11 @@ class MailState:
     summary_scan_date: str = ''
     summary_scan_slots_done: list[int] = field(default_factory=list)
     summary_scan_results: dict[str, str] = field(default_factory=dict)
+
+    # 工作台日志机器人自动触发账本（每个工作日仅触发一次）
+    workbench_triggered_dates: list[str] = field(default_factory=list)
+    workbench_last_result: str = ''
+    workbench_last_result_at: str = ''
 
     # 常驻告警状态（必须手动关闭或补发成功后才清除）
     unresolved_missed_report_date: str = ''
@@ -403,6 +422,31 @@ def load_mail_config(path: Path = MAIL_CONFIG_FILE) -> MailConfig:
         1,
         60,
     )
+    config.workbench_enabled = _safe_bool(
+        section.get('workbench_enabled'), False
+    )
+    config.workbench_base_url = (
+        (section.get('workbench_base_url') or DEFAULT_WORKBENCH_BASE_URL)
+        .strip()
+        or DEFAULT_WORKBENCH_BASE_URL
+    )
+    config.workbench_username = (
+        section.get('workbench_username') or ''
+    ).strip()
+    config.workbench_password_enc = (
+        section.get('workbench_password_enc') or ''
+    ).strip()
+    config.workbench_email = (
+        section.get('workbench_email') or ''
+    ).strip()
+    config.workbench_trigger_minutes = _clamp(
+        _safe_int(
+            section.get('workbench_trigger_minutes'),
+            DEFAULT_WORKBENCH_TRIGGER_MINUTES,
+        ),
+        1,
+        60,
+    )
     config.plan_remind_time = normalize_hhmm(
         section.get('plan_remind_time') or DEFAULT_PLAN_REMIND_TIME,
         DEFAULT_PLAN_REMIND_TIME,
@@ -482,6 +526,18 @@ summary_scan_time = {normalize_hhmm(config.summary_scan_time, DEFAULT_SUMMARY_SC
 summary_retry_minutes = {_clamp(int(config.summary_retry_minutes), 1, 60)}
 summary_before_disable_minutes = {_clamp(int(config.summary_before_disable_minutes), 1, 60)}
 
+; ===== 工作台「日志生成机器人」自动触发（等价于手动点击一次「筛选」） =====
+; 开启后每个工作日会在首次扫描前自动触发一次，把当日工作日志发到本人邮箱
+workbench_enabled = {flag(config.workbench_enabled)}
+workbench_base_url = {_single_line(config.workbench_base_url) or DEFAULT_WORKBENCH_BASE_URL}
+workbench_username = {_single_line(config.workbench_username)}
+; 工作台密码同样使用 Windows DPAPI 加密
+workbench_password_enc = {_single_line(config.workbench_password_enc)}
+; 日志邮件接收邮箱（留空则使用 SMTP 邮箱账号，绝不使用汇报收件人列表）
+workbench_email = {_single_line(config.workbench_email)}
+; 首次扫描前提前多少分钟触发（默认 2 分钟）
+workbench_trigger_minutes = {_clamp(int(config.workbench_trigger_minutes), 1, 60)}
+
 ; ===== 早报库存与提醒 =====
 plan_remind_time = {normalize_hhmm(config.plan_remind_time, DEFAULT_PLAN_REMIND_TIME)}
 plan_min_stock_days = {_clamp(int(config.plan_min_stock_days), 1, 14)}
@@ -559,6 +615,18 @@ def load_mail_state(path: Path = MAIL_STATE_FILE) -> MailState:
         state.summary_scan_results = {
             str(k): str(v) for k, v in raw_results.items()
         }
+
+    raw_wb_dates = data.get('workbench_triggered_dates')
+    if isinstance(raw_wb_dates, list):
+        state.workbench_triggered_dates = sorted(
+            {str(d).strip() for d in raw_wb_dates if d}
+        )[-MAX_SENT_DATE_HISTORY:]
+    state.workbench_last_result = str(
+        data.get('workbench_last_result') or ''
+    ).strip()
+    state.workbench_last_result_at = str(
+        data.get('workbench_last_result_at') or ''
+    ).strip()
 
     state.unresolved_missed_report_date = str(
         data.get('unresolved_missed_report_date') or ''
@@ -872,6 +940,8 @@ class MailService:
         self._next_poll = 0.0
         self._next_flush = 0.0
         self._next_schedule = 0.0
+        self._next_workbench_retry = 0.0
+        self._workbench_inflight = False
         self._last_error_log = 0.0
         self._last_alert_sig: tuple = ()
         self.on_alerts_changed: Optional[
@@ -919,6 +989,9 @@ class MailService:
                 summary_scan_results=dict(
                     self.state.summary_scan_results
                 ),
+                workbench_triggered_dates=list(
+                    self.state.workbench_triggered_dates
+                ),
             )
 
     def update_config(
@@ -926,9 +999,18 @@ class MailService:
         new_config: MailConfig,
         smtp_password: Optional[str] = None,
         imap_password: Optional[str] = None,
+        workbench_password: Optional[str] = None,
     ) -> None:
         with self._lock:
             new_config = replace(new_config)
+            if workbench_password is not None:
+                new_config.workbench_password_enc = protect_secret(
+                    workbench_password, 'AutoNetGuard Workbench'
+                )
+            else:
+                new_config.workbench_password_enc = (
+                    self.config.workbench_password_enc
+                )
             if smtp_password is not None:
                 new_config.smtp_password_enc = protect_secret(
                     smtp_password, 'AutoNetGuard SMTP'
@@ -972,7 +1054,8 @@ class MailService:
             '邮件设置已更新: '
             f'SMTP={"开启" if new_config.smtp_enabled else "关闭"}, '
             f'远程控制={"开启" if new_config.imap_enabled else "关闭"}, '
-            f'傍晚日报3次扫描={"开启" if new_config.summary_enabled else "关闭"}'
+            f'傍晚日报3次扫描={"开启" if new_config.summary_enabled else "关闭"}, '
+            f'工作台自动触发={"开启" if new_config.workbench_enabled else "关闭"}'
         )
 
     # ---------------- 工作日 / 节假日判断 ----------------
@@ -1620,6 +1703,7 @@ class MailService:
 
         # 傍晚 3 次精准日报扫描（只在指定 3 个时间点触发，零全天轮询！）
         if config.summary_enabled and self.schedule_store is not None:
+            self._maybe_trigger_workbench_log(config, now=now)
             self._run_scheduled_summary_scans(config, now=now)
 
         # 远程控制命令轮询（仅当显式开启 imap_enabled 时才轮询）
@@ -1718,6 +1802,205 @@ class MailService:
 
         if failed:
             self._next_schedule = time.monotonic() + 300
+
+    # ---------------- 工作台日志机器人自动触发 ----------------
+    def _workbench_email(self, config: MailConfig) -> str:
+        return (
+            config.workbench_email.strip()
+            or config.smtp_username.strip()
+        )
+
+    def _workbench_password(self, config: MailConfig) -> str:
+        return unprotect_secret(
+            config.workbench_password_enc, 'AutoNetGuard Workbench'
+        )
+
+    def _workbench_scan_schedule(
+        self, config: MailConfig, day: datetime.date
+    ) -> list[tuple[int, datetime.datetime]]:
+        return compute_summary_scan_schedule(
+            day,
+            first_time_hhmm=config.summary_scan_time,
+            retry_minutes=config.summary_retry_minutes,
+            disable_dt=self._get_today_disable_dt(day),
+            before_disable_minutes=config.summary_before_disable_minutes,
+        )
+
+    def get_workbench_trigger_dt(
+        self,
+        config: Optional[MailConfig] = None,
+        now: Optional[datetime.datetime] = None,
+    ) -> Optional[datetime.datetime]:
+        """返回今日工作台触发时间（首次扫描前 N 分钟）；非工作日返回 None。"""
+        cfg = config if config is not None else self.snapshot_config()
+        current = now or datetime.datetime.now()
+        day = current.date()
+        if not cfg.workbench_enabled:
+            return None
+        is_work, _ = self.get_day_work_status(day, cfg)
+        if not is_work:
+            return None
+        schedule = self._workbench_scan_schedule(cfg, day)
+        if not schedule:
+            return None
+        first_dt = schedule[0][1]
+        return first_dt - datetime.timedelta(
+            minutes=cfg.workbench_trigger_minutes
+        )
+
+    def get_workbench_status(
+        self, now: Optional[datetime.datetime] = None
+    ) -> dict:
+        """工作台自动触发状态，供日报扫描页展示。"""
+        cfg = self.snapshot_config()
+        state = self.snapshot_state()
+        current = now or datetime.datetime.now()
+        today_str = current.date().isoformat()
+        trigger_dt = self.get_workbench_trigger_dt(cfg, current)
+        return {
+            'enabled': cfg.workbench_enabled,
+            'configured': bool(
+                cfg.workbench_base_url.strip()
+                and cfg.workbench_username.strip()
+                and cfg.workbench_password_enc.strip()
+                and self._workbench_email(cfg)
+            ),
+            'trigger_time': (
+                trigger_dt.strftime('%H:%M') if trigger_dt else ''
+            ),
+            'triggered_today': (
+                today_str in state.workbench_triggered_dates
+            ),
+            'last_result': state.workbench_last_result,
+            'last_result_at': state.workbench_last_result_at,
+            'email': self._workbench_email(cfg),
+        }
+
+    def _record_workbench_result(self, ok: bool, message: str) -> None:
+        stamp = datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+        with self._lock:
+            self.state.workbench_last_result = (
+                ('成功：' if ok else '失败：') + message
+            )
+            self.state.workbench_last_result_at = stamp
+            save_mail_state(self.state, self.state_path)
+
+    def _maybe_trigger_workbench_log(
+        self,
+        config: MailConfig,
+        now: Optional[datetime.datetime] = None,
+    ) -> bool:
+        """到点后后台触发一次工作台「筛选」，不阻塞日报扫描线程。"""
+        cfg = config
+        current = now or datetime.datetime.now()
+        if not cfg.workbench_enabled or not cfg.summary_enabled:
+            return False
+        today = current.date()
+        today_str = today.isoformat()
+        if not self._workbench_email(cfg):
+            return False
+        if (
+            not cfg.workbench_base_url.strip()
+            or not cfg.workbench_username.strip()
+            or not cfg.workbench_password_enc.strip()
+        ):
+            return False
+        is_work, _ = self.get_day_work_status(today, cfg)
+        if not is_work:
+            return False
+        with self._lock:
+            if today_str in self.state.workbench_triggered_dates:
+                return False
+        if self.is_daily_slot_sent(today_str, 'afternoon'):
+            return False
+        if self.has_manual_scheduled_afternoon(today_str):
+            return False
+        trigger_dt = self.get_workbench_trigger_dt(cfg, current)
+        if trigger_dt is None or current < trigger_dt:
+            return False
+        schedule = self._workbench_scan_schedule(cfg, today)
+        if not schedule:
+            return False
+        # 最后一轮扫描前 5 分钟之后不再触发，避免与扫描抢跑
+        if current > schedule[-1][1] - datetime.timedelta(minutes=5):
+            return False
+        if time.monotonic() < self._next_workbench_retry:
+            return False
+        with self._lock:
+            if self._workbench_inflight:
+                return False
+            self._workbench_inflight = True
+        threading.Thread(
+            target=self._run_workbench_trigger,
+            args=(cfg, today, today_str),
+            name='workbench-trigger',
+            daemon=True,
+        ).start()
+        return True
+
+    def _run_workbench_trigger(
+        self,
+        config: MailConfig,
+        day: datetime.date,
+        day_str: str,
+    ) -> None:
+        try:
+            result = trigger_work_log(
+                config.workbench_base_url,
+                config.workbench_username,
+                self._workbench_password(config),
+                self._workbench_email(config),
+                day=day,
+            )
+        except WorkbenchError as exc:
+            self._next_workbench_retry = time.monotonic() + 180
+            self._record_workbench_result(False, str(exc))
+            log(f'工作台日志触发失败（3 分钟后重试）: {exc}')
+            return
+        except Exception as exc:
+            self._next_workbench_retry = time.monotonic() + 180
+            self._record_workbench_result(False, f'异常: {exc}')
+            log(f'工作台日志触发异常（3 分钟后重试）: {exc}')
+            return
+        finally:
+            with self._lock:
+                self._workbench_inflight = False
+
+        message = str(result.get('message') or '已触发')
+        with self._lock:
+            if day_str not in self.state.workbench_triggered_dates:
+                self.state.workbench_triggered_dates.append(day_str)
+                self.state.workbench_triggered_dates = sorted(
+                    set(self.state.workbench_triggered_dates)
+                )[-MAX_SENT_DATE_HISTORY:]
+            self.state.workbench_last_result = f'成功：{message}'
+            self.state.workbench_last_result_at = (
+                datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+            )
+            save_mail_state(self.state, self.state_path)
+        log(f'工作台日志邮件自动触发成功: {day_str} | {message}')
+
+    def trigger_workbench_now(self) -> dict:
+        """手动触发一次工作台日志邮件（仅发到本人邮箱，不占用晚报硬锁）。"""
+        cfg = self.snapshot_config()
+        if not cfg.workbench_base_url.strip() or not (
+            cfg.workbench_username.strip()
+        ) or not (cfg.workbench_password_enc.strip()):
+            raise WorkbenchError(
+                '请先在「系统设置 → 日报扫描与提醒规则」填写工作台地址、'
+                '账号与密码并保存'
+            )
+        email = self._workbench_email(cfg)
+        result = trigger_work_log(
+            cfg.workbench_base_url,
+            cfg.workbench_username,
+            self._workbench_password(cfg),
+            email,
+            day=datetime.date.today(),
+        )
+        message = str(result.get('message') or '已触发')
+        self._record_workbench_result(True, message)
+        return result
 
     # ---------------- 傍晚 3 次精准扫描实现 ----------------
     def _reset_scan_state_if_new_day(self, today_str: str) -> None:
