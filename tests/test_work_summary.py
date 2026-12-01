@@ -1297,6 +1297,294 @@ class TestWorkSummaryAndSafetyLocks(unittest.TestCase):
             self.assertIn('今日早报内容', txt_text)
             self.assertIn('今日晚报内容', txt_text)
 
+    def test_system_notify_and_test_mail_never_fallback_to_mail_to(
+        self,
+    ) -> None:
+        """无 notify_to/smtp_username/mail_from 时严禁回退 mail_to。"""
+        from netguard.mail import MailError
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = MailConfig(
+                smtp_enabled=True,
+                smtp_host='smtp.example.com',
+                smtp_username='',
+                mail_from='',
+                notify_to='',
+                mail_to='boss@example.com',
+                notify_warning=True,
+            )
+            svc = MailService(
+                _DummyDaemon(), root / 'mail.ini', root / 'mail_state.json'
+            )
+            svc.update_config(cfg, '', None)
+
+            with patch('netguard.mail.send_mail') as mocked:
+                with self.assertRaises(MailError):
+                    svc.send_test(cfg)
+                mocked.assert_not_called()
+
+            svc.notify('warning', '断网预警', '即将断网')
+            self.assertEqual(svc.state.outbox, [])
+
+            # 即便队列残留空收件人项，_flush_outbox 也不得传 to=None 回退到 mail_to
+            svc.state.outbox.append(
+                {
+                    'id': 'bad-1',
+                    'to': '',
+                    'subject': '空收件人异常项',
+                    'body': 'body',
+                    'attempts': 0,
+                }
+            )
+            with patch('netguard.mail.send_mail') as mocked:
+                svc._flush_outbox(cfg)
+                mocked.assert_not_called()
+            self.assertEqual(svc.state.outbox, [])
+
+    def test_auto_scan_smtp_failure_does_not_block_later_scans(self) -> None:
+        """第 1 次扫描 SMTP 临时失败不得污染定时计划，第 2 次扫描应继续拉取并成功发送。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg_path = root / 'mail.ini'
+            state_path = root / 'mail_state.json'
+            sched_path = root / 'scheduled_mails.json'
+            cfg = MailConfig(
+                smtp_enabled=True,
+                smtp_host='smtp.example.com',
+                smtp_username='me@example.com',
+                mail_to='team@example.com',
+                summary_enabled=True,
+                summary_scan_time='18:30',
+                summary_retry_minutes=10,
+                summary_before_disable_minutes=10,
+            )
+            save_mail_config(cfg, cfg_path)
+            store = ScheduleStore(sched_path)
+            svc = MailService(_DummyDaemon(), cfg_path, state_path, store)
+
+            draft = ExtractedSummary(
+                uid='301',
+                message_id='<m301@example>',
+                from_addr='bot@example.com',
+                raw_subject='[draft]工作总结[2026-12-01]',
+                date_str='2026-12-01',
+                target_subject='工作总结[2026-12-01]',
+                body='项目名称：测试项目\n一、主题：\n    1、完成第1轮测试',
+            )
+            attempts = {'n': 0}
+
+            def flaky_send(c, s, b, to=None, **kw):
+                attempts['n'] += 1
+                if attempts['n'] == 1:
+                    raise RuntimeError('SMTP 临时超时')
+
+            with patch.object(
+                svc, '_fetch_today_summary_from_imap', return_value=draft
+            ), patch('netguard.mail.send_mail', side_effect=flaky_send):
+                svc._run_scheduled_summary_scans(
+                    cfg, now=dt.datetime(2026, 12, 1, 18, 31)
+                )
+                self.assertFalse(
+                    svc.is_daily_slot_sent('2026-12-01', 'afternoon')
+                )
+                self.assertFalse(
+                    svc.has_manual_scheduled_afternoon('2026-12-01')
+                )
+
+                # 第 2 次扫描正常执行并成功发送
+                svc._run_scheduled_summary_scans(
+                    cfg, now=dt.datetime(2026, 12, 1, 18, 41)
+                )
+                self.assertEqual(attempts['n'], 2)
+                self.assertTrue(
+                    svc.is_daily_slot_sent('2026-12-01', 'afternoon')
+                )
+                saved = store.get('2026-12-01|afternoon')
+                self.assertIsNotNone(saved)
+                assert saved is not None
+                self.assertEqual(saved.status, 'sent')
+
+    def test_offline_missed_summary_alert_and_same_evening_dismiss(
+        self,
+    ) -> None:
+        """断网/过第3次扫描窗口后仍触发本地提醒，且当晚关闭后不再反复弹出。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg_path = root / 'mail.ini'
+            state_path = root / 'mail_state.json'
+            sched_path = root / 'scheduled_mails.json'
+            cfg = MailConfig(
+                smtp_enabled=True,
+                smtp_username='me@example.com',
+                mail_to='team@example.com',
+                summary_enabled=True,
+                summary_scan_time='18:30',
+                summary_retry_minutes=10,
+                summary_before_disable_minutes=10,
+            )
+            save_mail_config(cfg, cfg_path)
+            store = ScheduleStore(sched_path)
+            daemon = _DummyDaemon()
+            daemon.adapter_up = False
+            svc = MailService(daemon, cfg_path, state_path, store)
+
+            # 20:35 已断网且超过 20:20+8 分钟扫描窗口，本地检测应触发告警
+            late_now = dt.datetime(2026, 12, 1, 20, 35)
+            svc._check_summary_missed_local(cfg, late_now)
+            self.assertEqual(
+                svc.state.unresolved_missed_report_date, '2026-12-01'
+            )
+
+            # 当晚手动关闭后，同一天再次检测不得反复弹出
+            svc.dismiss_alert('missed_report')
+            self.assertEqual(svc.state.unresolved_missed_report_date, '')
+            self.assertEqual(
+                svc.state.dismissed_missed_report_date, '2026-12-01'
+            )
+            svc._check_summary_missed_local(cfg, dt.datetime(2026, 12, 1, 20, 40))
+            self.assertEqual(svc.state.unresolved_missed_report_date, '')
+
+            # 跨天回滚补记：昨日已有扫描记录但未发送，次日开机离线也能补记昨晚未发
+            svc.state.summary_scan_date = '2026-12-02'
+            svc.state.dismissed_missed_report_date = ''
+            svc._check_summary_missed_local(cfg, dt.datetime(2026, 12, 3, 8, 5))
+            self.assertEqual(
+                svc.state.unresolved_missed_report_date, '2026-12-02'
+            )
+            self.assertEqual(svc.state.summary_scan_date, '2026-12-03')
+
+    def test_weekend_network_window_and_abnormal_window_guard(self) -> None:
+        """周末跳过每日网卡定时时，联网窗口不再按工作日时间误拦截；异常窗口拒绝发送。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg_path = root / 'mail.ini'
+            state_path = root / 'mail_state.json'
+            store = ScheduleStore(root / 'scheduled_mails.json')
+            daemon = _DummyDaemon()
+            svc = MailService(daemon, cfg_path, state_path, store)
+
+            # 2026-11-28 是周六，不应用每日 07:30/20:30 拦截
+            self.assertTrue(
+                svc.is_network_time(dt.datetime(2026, 11, 28, 7, 0))[0]
+            )
+            self.assertTrue(
+                svc.is_network_time(dt.datetime(2026, 11, 28, 21, 0))[0]
+            )
+
+            # 异常窗口：开网 20:00（+5m=20:05）晚于断网 19:00
+            daemon.config.enable_time = '20:00'
+            daemon.config.disable_time = '19:00'
+            item = ScheduledMail(
+                id='2026-12-02|morning',
+                date='2026-12-02',
+                slot='morning',
+                scheduled_at='2026-12-02 08:00',
+                subject='工作计划[2026-12-02]',
+                body='内容',
+            )
+            eff, reason = svc._window_adjusted_send_moment(item)
+            self.assertIsNone(eff)
+            self.assertIn('配置异常', reason)
+
+            # 未开启 SMTP 与晚报扫描时，允许自由调整断网时间（只要开网+5m < 断网）
+            self.assertEqual(
+                svc.validate_online_schedule(
+                    enable_enabled=True,
+                    enable_time='07:30',
+                    disable_enabled=True,
+                    disable_time='18:00',
+                    morning_time='08:00',
+                    scan_time='18:30',
+                    retry_minutes=10,
+                    workbench_minutes=2,
+                    before_disable_minutes=10,
+                    check_morning=False,
+                    check_summary=False,
+                ),
+                '',
+            )
+
+    def test_corrupt_stores_backed_up_and_protected_from_empty_overwrite(
+        self,
+    ) -> None:
+        """无法解密/解析的存储文件应备份并阻止空数据覆盖原文件。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            hist_path = root / 'report_history.json'
+            sched_path = root / 'scheduled_mails.json'
+            hist_path.write_text('NOT_VALID_CIPHERTEXT_OR_JSON', encoding='utf-8')
+            sched_path.write_text('NOT_VALID_CIPHERTEXT_OR_JSON', encoding='utf-8')
+
+            hist = ReportHistoryStore(hist_path)
+            sched = ScheduleStore(sched_path)
+            hist.save()
+            sched.save()
+
+            self.assertEqual(
+                hist_path.read_text(encoding='utf-8'),
+                'NOT_VALID_CIPHERTEXT_OR_JSON',
+            )
+            self.assertEqual(
+                sched_path.read_text(encoding='utf-8'),
+                'NOT_VALID_CIPHERTEXT_OR_JSON',
+            )
+            self.assertTrue(list(root.glob('report_history.json.corrupt.*.bak')))
+            self.assertTrue(list(root.glob('scheduled_mails.json.corrupt.*.bak')))
+
+    def test_parse_batch_header_fetch_both_uid_positions(self) -> None:
+        """批量邮件头解析应同时兼容 UID 在前和 UID 在后两种 IMAP 响应。"""
+        from netguard.mail import _parse_batch_header_fetch
+
+        mixed_response = [
+            (
+                b'1 (UID 101 BODY[HEADER.FIELDS (SUBJECT TO DATE MESSAGE-ID)] {20}',
+                b'Subject: Plan 1\r\n\r\n',
+            ),
+            b')',
+            (
+                b'2 (BODY[HEADER.FIELDS (SUBJECT TO DATE MESSAGE-ID)] {20}',
+                b'Subject: Plan 2\r\n\r\n',
+            ),
+            b' UID 202)',
+        ]
+        parsed = _parse_batch_header_fetch(mixed_response)
+        self.assertEqual(parsed[101], b'Subject: Plan 1\r\n\r\n')
+        self.assertEqual(parsed[202], b'Subject: Plan 2\r\n\r\n')
+
+    def test_today_send_times_includes_first_morning_and_history_version(
+        self,
+    ) -> None:
+        from netguard.report_history import HistoryRecord
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = ScheduleStore(root / 'scheduled_mails.json')
+            hist = ReportHistoryStore(root / 'report_history.json')
+            v0 = hist.version
+            hist.upsert(
+                HistoryRecord(
+                    date='2026-12-01',
+                    kind='morning',
+                    subject='工作计划[2026-12-01]',
+                    sent_at='2026-12-01 08:00:00',
+                    body='计划内容',
+                )
+            )
+            self.assertGreater(hist.version, v0)
+
+            svc = MailService(
+                _DummyDaemon(),
+                root / 'mail.ini',
+                root / 'mail_state.json',
+                store,
+                history_store=hist,
+            )
+            today_str = dt.date.today().isoformat()
+            svc.state.send_jitter[today_str] = {'morning': 60, 'afternoon': 0}
+            info = svc.get_today_send_times()
+            self.assertIsNotNone(info.get('first_morning'))
+
 
 class TestSendJitterRandom(unittest.TestCase):
     def test_offset_range_and_never_zero(self) -> None:

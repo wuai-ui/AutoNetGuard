@@ -19,6 +19,7 @@ import queue
 import re
 import threading
 import tkinter as tk
+import urllib.parse
 from dataclasses import replace
 from pathlib import Path
 from tkinter import filedialog, messagebox
@@ -41,15 +42,15 @@ from .scheduled_mail import (
     make_slot_id,
 )
 from .work_summary import parse_summary_date_strict
+from .workbench import WorkbenchError, _normalize_pin
 from .winutil import open_path
 
 _FONT = 'Microsoft YaHei UI'
 _MONO = 'Consolas'
 _WEEKDAYS = '一二三四五六日'
 
-# 历史日报：分页大小与每日自动刷新时间（早报 08:00 发出后刷新一次列表）
+# 历史日报：分页大小（自动刷新由 ReportHistoryStore.version 驱动，不再硬编码时间）
 _HISTORY_PAGE_SIZE = 20
-_HISTORY_AUTO_REFRESH_HOUR = 8
 
 # 现代浅色商务配色（Slate + Blue + Emerald + Amber + Rose）
 C_SIDEBAR = '#0F172A'
@@ -1052,14 +1053,18 @@ class MainWindow:
             else f'⚠️ 下个工作日（{_date_label(next_d)}）未编写'
         )
         actual = self.daemon.mail.get_today_send_times()
-        try:
-            mh, mm = map(int, settings.morning_time.split(':'))
-            morning_dt = dt.datetime.combine(
-                dt.date.today(), dt.time(mh, mm)
-            ) + dt.timedelta(seconds=actual['morning_offset'])
-            morning_actual = morning_dt.strftime('%H:%M')
-        except Exception:
-            morning_actual = settings.morning_time
+        first_morning = actual.get('first_morning')
+        if first_morning is not None:
+            morning_actual = first_morning.strftime('%H:%M')
+        else:
+            try:
+                mh, mm = map(int, settings.morning_time.split(':'))
+                morning_dt = dt.datetime.combine(
+                    dt.date.today(), dt.time(mh, mm)
+                ) + dt.timedelta(seconds=actual['morning_offset'])
+                morning_actual = morning_dt.strftime('%H:%M')
+            except Exception:
+                morning_actual = settings.morning_time
         first_afternoon = actual.get('first_afternoon')
         afternoon_actual = (
             first_afternoon.strftime('%H:%M')
@@ -1394,23 +1399,70 @@ class MainWindow:
                 parent=self.root,
             )
             return
-        self._save_schedule_slot()
-        item = self.daemon.schedule_store.get(meta['id'])
-        if item is None or not item.has_content():
+
+        to_val = self._ed_to_var.get().strip()
+        subj = self._ed_subject_var.get().strip()
+        body = self._ed_body.get('1.0', 'end-1c')
+        if not body.strip():
+            messagebox.showwarning(
+                '正文为空',
+                '正文不能为空，请填写邮件内容后再发送。',
+                parent=self.root,
+            )
             return
+
+        cfg = self.daemon.mail.snapshot_config()
+        store = self.daemon.schedule_store
+        scheduled_at = (
+            meta['scheduled_at']
+            if meta['slot'] == 'custom'
+            else store.slot_datetime(meta['date'], meta['slot'])
+            or meta['scheduled_at']
+        )
+        display_subj = (
+            subj
+            or (
+                f'工作计划[{meta["date"]}]'
+                if meta['slot'] == 'morning'
+                else f'工作总结[{meta["date"]}]'
+                if meta['slot'] == 'afternoon'
+                else f'AutoNetGuard 定时邮件 - {meta["date"]}'
+            )
+        )
+        # 必须先经用户二次确认再落盘，避免在确认框打开期间被后台定时线程抢发
         if not messagebox.askyesno(
             '确认立即发送',
-            f'确定立即发送给：\n{item.to or self.daemon.mail.snapshot_config().mail_to}\n\n'
-            f'主题：{item.subject}\n\n'
+            f'确定立即发送给：\n{to_val or cfg.mail_to}\n\n'
+            f'主题：{display_subj}\n\n'
             '发送后今日该时段将被锁定（每天仅限 1 次）。',
             parent=self.root,
         ):
             return
+        if self.daemon.mail.is_daily_slot_sent(meta['date'], meta['slot']):
+            messagebox.showwarning(
+                '已拦截',
+                '该日期早报/晚报已发送过，严格禁止重复发送！',
+                parent=self.root,
+            )
+            return
+
+        item = store.upsert(
+            ScheduledMail(
+                id=meta['id'],
+                date=meta['date'],
+                slot=meta['slot'],
+                scheduled_at=scheduled_at,
+                to=to_val,
+                subject=subj,
+                body=body,
+                status='pending',
+            )
+        )
+        self._selected_slot_item = item
         self._ed_status_lbl.configure(
             text='正在发送中，请稍候…', text_color=C_PRIMARY
         )
         self._ed_send_btn.configure(state='disabled')
-        cfg = self.daemon.mail.snapshot_config()
 
         def done(ok_call: bool, res: object) -> None:
             self._refresh_schedule_list()
@@ -1852,8 +1904,8 @@ class MainWindow:
         self._history_filtered_items: list[tuple[str, bool, bool]] = []
         self._history_page_index = 0
         self._history_dirty = True
+        self._history_rendered_version = -1
         self._history_last_refresh_at = ''
-        self._history_last_auto_refresh_date: Optional[dt.date] = None
 
         # 顶部三行紧凑工具卡片（统计 / 搜索与同步 / 快捷勾选与导出）
         top = _make_card(page)
@@ -2179,46 +2231,30 @@ class MainWindow:
             text_color=C_SUCCESS,
         )
 
-    def _history_auto_ready(self, now: dt.datetime) -> bool:
-        """08:00 是早报发送时间，预留 ±5 分钟随机偏移，08:07 后再兜底刷新。"""
-        if now.hour < _HISTORY_AUTO_REFRESH_HOUR:
-            return False
-        if now.hour > _HISTORY_AUTO_REFRESH_HOUR or now.minute >= 7:
-            return True
-        m_rec, _ = self.daemon.history_store.get_by_date(
-            now.date().isoformat()
-        )
-        return m_rec is not None
-
     def _maybe_auto_refresh_history(self) -> None:
-        """每日 08:00 后自动刷新一次（早报 08:00 发出后归档入列表）。"""
-        now = dt.datetime.now()
-        if self._history_last_auto_refresh_date == now.date():
-            return
-        if not self._history_auto_ready(now):
-            return
-        self._history_last_auto_refresh_date = now.date()
-        self._refresh_history_page(force=True)
+        """数据版本变化时自动刷新（早报/晚报发送归档或同步完成后即时感知）。"""
+        if (
+            self.daemon.history_store.version
+            != self._history_rendered_version
+        ):
+            self._refresh_history_page(force=True)
 
     def _refresh_history_page(self, force: bool = False) -> None:
         """按需加载历史日报列表。
 
-        - 首次进入、手动刷新、同步完成、每日 08:00 后首次进入时才真正查询；
+        - 首次进入、手动刷新、同步完成或有新日报归档（版本号递增）时才查询；
         - 其余切换页面操作直接复用已渲染结果，不重复查询/重绘。
         """
-        now = dt.datetime.now()
-        auto_due = (
-            self._history_last_auto_refresh_date != now.date()
-            and self._history_auto_ready(now)
-        )
-        if not force and not self._history_dirty and not auto_due:
+        store = self.daemon.history_store
+        cur_version = store.version
+        version_changed = cur_version != self._history_rendered_version
+        if not force and not self._history_dirty and not version_changed:
             return
+        now = dt.datetime.now()
         self._history_dirty = False
-        if auto_due:
-            self._history_last_auto_refresh_date = now.date()
+        self._history_rendered_version = cur_version
         self._history_last_refresh_at = now.strftime('%H:%M:%S')
 
-        store = self.daemon.history_store
         stats = store.stats()
         sync_txt = (
             f'上次同步：{stats["last_sync_at"]}'
@@ -3334,7 +3370,7 @@ class MainWindow:
             hover_color='#D1FAE5',
             text_color=C_SUCCESS,
             command=self._fetch_workbench_pin,
-        ).pack(side='left')
+        ).pack(side='left', padx=(0, 8))
         ctk.CTkButton(
             wb_bar,
             text='⚡ 测试触发工作台日志（只发本人邮箱）',
@@ -3465,12 +3501,15 @@ class MainWindow:
                 else 0
             ),
             before_disable_minutes=_int_or(self._r_before_dis.get(), 10),
+            check_morning=bool(self._m_smtp_en.get()),
+            check_summary=bool(self._r_sum_en.get()),
         )
         if online_error:
             messagebox.showerror(
                 '联网时间冲突', online_error, parent=self.root
             )
             return
+        skip_off = bool(self._s_net_skip_off_var.get())
         self.daemon.apply_settings(
             {
                 'adapter_name': self._s_adapter_var.get().strip() or 'auto',
@@ -3481,11 +3520,18 @@ class MainWindow:
                 'disable_time': normalize_hhmm(self._s_dis_time_var.get()),
                 'daily_enable_enabled': bool(self._s_en_en_var.get()),
                 'enable_time': normalize_hhmm(self._s_en_time_var.get()),
-                'skip_holidays_and_weekends': bool(
-                    self._s_net_skip_off_var.get()
-                ),
+                'skip_holidays_and_weekends': skip_off,
             }
         )
+        # 同步跳过节假日开关到邮件配置与规则页复选框，避免两边状态漂移
+        cur_mc = self.daemon.mail.snapshot_config()
+        if cur_mc.skip_holidays_and_weekends != skip_off:
+            self.daemon.mail.update_config(
+                replace(cur_mc, skip_holidays_and_weekends=skip_off),
+                None,
+                None,
+            )
+        self._r_skip_off.set(skip_off)
         self.daemon.schedule_store.update_settings(
             ScheduleSettings(
                 morning_time=normalize_hhmm(self._s_morning_var.get()),
@@ -3577,6 +3623,8 @@ class MainWindow:
                 else 0
             ),
             before_disable_minutes=_int_or(self._r_before_dis.get(), 10),
+            check_morning=bool(self._m_smtp_en.get()),
+            check_summary=bool(self._r_sum_en.get()),
         )
         if online_error:
             messagebox.showerror(
@@ -3584,6 +3632,47 @@ class MainWindow:
             )
             return
         cfg = self._collect_mail_config()
+        if (
+            cfg.smtp_enabled
+            and cfg.smtp_username.strip()
+            and cfg.smtp_security == 'none'
+        ):
+            messagebox.showerror(
+                '安全配置错误',
+                'SMTP 启用账号密码时安全模式不能为 none，请选择 ssl 或 starttls。',
+                parent=self.root,
+            )
+            return
+        if (
+            cfg.imap_enabled or cfg.summary_enabled
+        ) and cfg.imap_security == 'none':
+            messagebox.showerror(
+                '安全配置错误',
+                'IMAP 安全模式不能为 none，请选择 ssl 或 starttls。',
+                parent=self.root,
+            )
+            return
+        wb_url = cfg.workbench_base_url.strip()
+        if cfg.workbench_enabled or wb_url:
+            parts = urllib.parse.urlsplit(wb_url)
+            if parts.scheme != 'https' or not parts.hostname:
+                messagebox.showerror(
+                    '工作台地址错误',
+                    '为保护账号密码，工作台地址必须使用有效的 https:// 地址。',
+                    parent=self.root,
+                )
+                return
+        if cfg.workbench_cert_sha256:
+            try:
+                normalized_pin = _normalize_pin(cfg.workbench_cert_sha256)
+            except WorkbenchError as exc:
+                messagebox.showerror(
+                    '证书指纹格式错误', str(exc), parent=self.root
+                )
+                return
+            cfg = replace(cfg, workbench_cert_sha256=normalized_pin)
+            self._r_wb_pin.set(normalized_pin)
+
         pwd_raw = self._m_pwd.get().strip()
         wb_pwd_raw = self._r_wb_pwd.get().strip()
         self.daemon.mail.update_config(
@@ -3593,12 +3682,16 @@ class MainWindow:
             workbench_password=wb_pwd_raw if wb_pwd_raw else None,
         )
         self._r_wb_pwd.set('')
-        # 同步自定义休假/上班日期到网卡定时配置，填写一次两边同时生效
+        # 同步节假日开关与自定义休假/上班日期到网卡定时配置，填写一次两边同时生效
         with self.daemon._lock:
+            self.daemon.config.skip_holidays_and_weekends = (
+                cfg.skip_holidays_and_weekends
+            )
             self.daemon.config.custom_off_days = cfg.custom_off_days
             self.daemon.config.custom_work_days = cfg.custom_work_days
             self.daemon._save_config_locked()
             self.daemon._menu_dirty = True
+        self._s_net_skip_off_var.set(cfg.skip_holidays_and_weekends)
         # 同步下午默认时间
         ss = self.daemon.schedule_store.snapshot_settings()
         self.daemon.schedule_store.update_settings(
@@ -3653,14 +3746,7 @@ class MainWindow:
         ):
             return
         cfg = self._collect_mail_config()
-        wb_pwd_raw = self._r_wb_pwd.get().strip()
-        self.daemon.mail.update_config(
-            cfg,
-            None,
-            None,
-            workbench_password=wb_pwd_raw if wb_pwd_raw else None,
-        )
-        self._r_wb_pwd.set('')
+        wb_pwd_raw = self._r_wb_pwd.get().strip() or None
         self._r_wb_status.configure(
             text='正在登录工作台并触发「筛选」，请稍候…',
             text_color=C_PRIMARY,
@@ -3678,7 +3764,12 @@ class MainWindow:
                 text_color=C_SUCCESS,
             )
 
-        self._run_async(self.daemon.mail.trigger_workbench_now, done)
+        self._run_async(
+            lambda: self.daemon.mail.trigger_workbench_now(
+                config=cfg, workbench_password=wb_pwd_raw
+            ),
+            done,
+        )
 
     def _test_smtp_safe(self) -> None:
         if not self._ensure_network_allowed('发送测试邮件'):

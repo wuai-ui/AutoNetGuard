@@ -12,6 +12,7 @@ import datetime as dt
 import json
 import os
 import re
+import shutil
 import threading
 from dataclasses import asdict, dataclass, replace
 from email.message import Message
@@ -219,21 +220,47 @@ class ReportHistoryStore:
         self._lock = threading.RLock()
         self.records: dict[str, HistoryRecord] = {}
         self.last_sync_at: str = ''
+        self._version: int = 0
+        self._load_failed: bool = False
         self._load()
+
+    @property
+    def version(self) -> int:
+        with self._lock:
+            return self._version
+
+    def _backup_corrupt_file(self) -> None:
+        try:
+            stamp = dt.datetime.now().strftime('%Y%m%d%H%M%S')
+            backup = self.path.with_name(
+                f'{self.path.name}.corrupt.{stamp}.bak'
+            )
+            if not backup.exists():
+                shutil.copy2(self.path, backup)
+                log(f'已备份无法解析的历史日报文件至: {backup.name}')
+        except Exception as exc:
+            log(f'备份损坏的历史日报文件失败: {exc}')
 
     def _load(self) -> None:
         if not self.path.exists():
             return
         try:
             raw_text = self.path.read_text(encoding='utf-8')
+            if not raw_text.strip():
+                return
             text = decode_from_storage(
                 raw_text, 'AutoNetGuard Report History'
             )
             data = json.loads(text)
         except Exception as exc:
-            log(f'读取历史日报失败: {exc}')
+            self._load_failed = True
+            log(f'读取历史日报失败（已保护原文件不被空数据覆盖）: {exc}')
+            self._backup_corrupt_file()
             return
         if not isinstance(data, dict):
+            self._load_failed = True
+            log('历史日报文件结构异常，已保护原文件不被空数据覆盖')
+            self._backup_corrupt_file()
             return
         self.last_sync_at = str(data.get('last_sync_at') or '').strip()
         raw_items = data.get('records')
@@ -291,10 +318,17 @@ class ReportHistoryStore:
                     f'{body_date}|{rec.kind}（按正文首行日期）'
                 )
             if changed:
+                self._version += 1
                 self.save()
 
     def save(self) -> None:
         with self._lock:
+            if self._load_failed and not self.records:
+                log(
+                    '跳过保存历史日报：启动加载曾失败且当前为空，'
+                    '防止覆盖原加密文件'
+                )
+                return
             ordered = sorted(
                 self.records.values(),
                 key=lambda r: (r.date, 0 if r.kind == 'morning' else 1),
@@ -313,6 +347,7 @@ class ReportHistoryStore:
                 )
                 temp.write_text(content, encoding='utf-8')
                 os.replace(temp, self.path)
+                self._load_failed = False
             except Exception as exc:
                 log(f'保存历史日报失败: {exc}')
 
@@ -347,6 +382,7 @@ class ReportHistoryStore:
                 ):
                     return False
             self.records[record.key] = replace(record)
+            self._version += 1
             if persist:
                 self.save()
             return True
@@ -355,6 +391,7 @@ class ReportHistoryStore:
         ts = dt.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
         with self._lock:
             self.last_sync_at = ts
+            self._version += 1
             self.save()
         return ts
 

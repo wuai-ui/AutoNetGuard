@@ -196,6 +196,10 @@ class TestWorkbenchPayloadAndTrigger(unittest.TestCase):
             self.assertIn('https', str(ctx.exception))
             mocked.assert_not_called()
 
+    def test_invalid_hostname_rejected(self) -> None:
+        with self.assertRaises(workbench.WorkbenchError):
+            workbench.fetch_cert_fingerprint('https://')
+
 
 class TestMailServiceWorkbenchSchedule(unittest.TestCase):
     def _service(self, tmp: str) -> MailService:
@@ -240,6 +244,35 @@ class TestMailServiceWorkbenchSchedule(unittest.TestCase):
             self.assertTrue(svc._workbench_auth_locked())
             svc._reset_workbench_auth_failures()
             self.assertFalse(svc._workbench_auth_locked())
+
+    def test_update_config_resets_auth_lock_and_temp_trigger_no_write(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            svc = self._service(tmp)
+            cfg = self._cfg()
+            svc.update_config(cfg, None, None, workbench_password='old')
+            for _ in range(3):
+                svc._record_workbench_auth_failure()
+            self.assertTrue(svc._workbench_auth_locked())
+
+            # 修改工作台密码后应自动解锁
+            svc.update_config(cfg, None, None, workbench_password='new')
+            self.assertFalse(svc._workbench_auth_locked())
+
+            # 传入临时配置测试触发不应修改已落盘的 mail.ini
+            temp_cfg = self._cfg(workbench_username='temp_user')
+            with patch(
+                'netguard.mail.trigger_work_log',
+                return_value={'message': '测试成功'},
+            ) as mocked:
+                res = svc.trigger_workbench_now(
+                    config=temp_cfg, workbench_password='temp_pwd'
+                )
+                self.assertEqual(res['message'], '测试成功')
+                self.assertEqual(mocked.call_args.args[1], 'temp_user')
+                self.assertEqual(mocked.call_args.args[2], 'temp_pwd')
+            self.assertEqual(svc.snapshot_config().workbench_username, 'zf')
 
     def test_trigger_time_is_before_first_scan(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

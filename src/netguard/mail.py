@@ -68,7 +68,7 @@ from .work_summary import (
     strip_excluded_sections,
     validate_summary_body,
 )
-from .workdays import day_status, next_workday, parse_iso_date
+from .workdays import day_status, is_workday, next_workday, parse_iso_date
 from .workbench import (
     DEFAULT_WORKBENCH_BASE_URL,
     DEFAULT_WORKBENCH_TRIGGER_MINUTES,
@@ -261,6 +261,7 @@ class MailState:
 
     # 常驻告警状态（必须手动关闭或补发成功后才清除）
     unresolved_missed_report_date: str = ''
+    dismissed_missed_report_date: str = ''
     dismissed_plan_remind_date: str = ''
     dismissed_morning_missed_date: str = ''
 
@@ -305,6 +306,38 @@ def _mask_recipients(raw: str) -> str:
     if len(parts) == 1:
         return parts[0]
     return f'{parts[0]} 等 {len(parts)} 人'
+
+
+_UID_RE = re.compile(rb'\bUID\s+(\d+)\b', re.IGNORECASE)
+
+
+def _parse_batch_header_fetch(fetch_data: list) -> dict[int, bytes]:
+    """解析批量 UID FETCH (UID BODY.PEEK[HEADER.FIELDS ...]) 响应。
+
+    兼容不同 IMAP 服务器把 UID 放在 literal 前或 literal 后的两种返回格式。
+    """
+    result: dict[int, bytes] = {}
+    items = list(fetch_data or [])
+    for idx, entry in enumerate(items):
+        if not isinstance(entry, tuple) or len(entry) < 2:
+            continue
+        meta = entry[0] if isinstance(entry[0], (bytes, bytearray)) else b''
+        body = entry[1] if isinstance(entry[1], (bytes, bytearray)) else b''
+        if not body:
+            continue
+        match = _UID_RE.search(meta)
+        if match is None and idx + 1 < len(items):
+            nxt = items[idx + 1]
+            if isinstance(nxt, (bytes, bytearray)):
+                match = _UID_RE.search(nxt)
+        if match is None:
+            continue
+        try:
+            uid_val = int(match.group(1))
+        except ValueError:
+            continue
+        result[uid_val] = bytes(body)
+    return result
 
 
 def _atomic_write(path: Path, text: str) -> None:
@@ -692,6 +725,9 @@ def load_mail_state(path: Path = MAIL_STATE_FILE) -> MailState:
 
     state.unresolved_missed_report_date = str(
         data.get('unresolved_missed_report_date') or ''
+    ).strip()
+    state.dismissed_missed_report_date = str(
+        data.get('dismissed_missed_report_date') or ''
     ).strip()
     state.dismissed_plan_remind_date = str(
         data.get('dismissed_plan_remind_date') or ''
@@ -1120,8 +1156,20 @@ class MailService:
                         self.config.imap_password_enc
                     )
 
+            wb_creds_changed = (
+                workbench_password is not None
+                or new_config.workbench_username.strip()
+                != self.config.workbench_username.strip()
+                or new_config.workbench_base_url.strip()
+                != self.config.workbench_base_url.strip()
+            )
             self.config = new_config
             save_mail_config(new_config, self.config_path)
+            if wb_creds_changed:
+                self.state.workbench_auth_fail_date = ''
+                self.state.workbench_auth_fail_count = 0
+                self._next_workbench_retry = 0.0
+                save_mail_state(self.state, self.state_path)
             self._next_poll = 0.0
             self._next_flush = 0.0
             self._next_schedule = 0.0
@@ -1302,6 +1350,10 @@ class MailService:
                     '严格禁止重复发送。'
                 )
                 return False, f'{item.date} {label}今日已发送过（每天仅限 1 次）'
+            if not is_daily and store is not None:
+                cur = store.get(item.id)
+                if cur is not None and cur.status == 'sent':
+                    return False, '该定时邮件已发送过，已阻止重复发送'
             if slot_key in self._in_flight_slots:
                 return False, '该邮件正在发送中，已阻止并发重复发送'
             self._in_flight_slots.add(slot_key)
@@ -1360,19 +1412,27 @@ class MailService:
     # ---------------- 系统告警通知（与领导收件人隔离） ----------------
     def _system_notify_recipient(self, config: MailConfig) -> str:
         """网络断网/开网等系统事件通知只发给自己或 notify_to，绝不误发给领导列表。"""
+        from_addr = parseaddr(config.mail_from.strip())[1].strip()
         return (
             config.notify_to.strip()
             or config.smtp_username.strip()
-            or config.mail_to.strip()
+            or from_addr
         )
 
     def notify(self, kind: str, subject: str, body: str) -> None:
+        attr_kind = 'errors' if kind == 'error' else kind
         with self._lock:
             if not self.config.smtp_enabled:
                 return
-            if not getattr(self.config, f'notify_{kind}', False):
+            if not getattr(self.config, f'notify_{attr_kind}', False):
                 return
             target = self._system_notify_recipient(self.config)
+            if not target:
+                log(
+                    f'【安全拦截】未配置本人邮箱或系统通知收件人，'
+                    f'跳过系统通知「{_single_line(subject)}」（严禁回退汇报收件人列表）'
+                )
+                return
             self._enqueue_locked(target, subject, body)
             self._next_flush = 0.0
             self._wake.set()
@@ -1399,6 +1459,16 @@ class MailService:
         log(f'系统邮件已加入发送队列: {item["subject"]}')
 
     # ---------------- 傍晚 3 次日报扫描时间表 ----------------
+    @staticmethod
+    def _is_daemon_active_day(day: datetime.date, cfg) -> bool:
+        if not getattr(cfg, 'skip_holidays_and_weekends', False):
+            return True
+        return is_workday(
+            day,
+            custom_off=getattr(cfg, 'custom_off_days', ''),
+            custom_work=getattr(cfg, 'custom_work_days', ''),
+        )
+
     def _get_today_disable_dt(
         self, day: datetime.date
     ) -> Optional[datetime.datetime]:
@@ -1422,6 +1492,7 @@ class MailService:
                 if (
                     cfg.daily_disable_enabled
                     and st.paused_date != day.isoformat()
+                    and self._is_daemon_active_day(day, cfg)
                 ):
                     hhmm = normalize_hhmm(cfg.disable_time, '20:30')
                     h, m = map(int, hhmm.split(':'))
@@ -1452,7 +1523,10 @@ class MailService:
                             return parsed
                     except ValueError:
                         pass
-                if cfg.daily_enable_enabled:
+                if (
+                    cfg.daily_enable_enabled
+                    and self._is_daemon_active_day(day, cfg)
+                ):
                     hhmm = normalize_hhmm(cfg.enable_time, '07:30')
                     h, m = map(int, hhmm.split(':'))
                     return datetime.datetime(
@@ -1523,6 +1597,8 @@ class MailService:
         retry_minutes: int,
         workbench_minutes: int,
         before_disable_minutes: int,
+        check_morning: bool = True,
+        check_summary: bool = True,
     ) -> str:
         """校验邮件相关时间是否全部落在联网窗口内，返回错误文案（空为通过）。
 
@@ -1560,48 +1636,57 @@ class MailService:
             minutes=max(1, min(60, int(before_disable_minutes or 10)))
         )
 
+        if enable_enabled and disable_enabled and ready >= disable:
+            return (
+                f'联网窗口配置异常：开网后 {NETWORK_READY_DELAY_MINUTES} 分钟'
+                f'（{ready:%H:%M}）必须早于断网时间（{disable_time}）。'
+            )
+
         if enable_enabled:
-            earliest_morning = ready + jitter
-            if morning < earliest_morning:
-                return (
-                    f'早报设定时间 {morning_time} 早于允许时间：'
-                    f'开网后 {NETWORK_READY_DELAY_MINUTES} 分钟且预留 '
-                    f'±5 分钟随机偏移，最早只能设为 '
-                    f'{earliest_morning:%H:%M}。'
-                )
-            earliest_scan = ready + jitter + workbench_lead
-            if scan < earliest_scan:
-                return (
-                    f'晚报扫描设定时间 {scan_time} 早于允许时间：'
-                    f'工作台需在开网后 {NETWORK_READY_DELAY_MINUTES} 分钟、'
-                    f'预留下随机偏移与 {int(workbench_lead.total_seconds() // 60)} '
-                    f'分钟触发提前量，最早只能设为 {earliest_scan:%H:%M}。'
-                )
+            if check_morning:
+                earliest_morning = ready + jitter
+                if morning < earliest_morning:
+                    return (
+                        f'早报设定时间 {morning_time} 早于允许时间：'
+                        f'开网后 {NETWORK_READY_DELAY_MINUTES} 分钟且预留 '
+                        f'±5 分钟随机偏移，最早只能设为 '
+                        f'{earliest_morning:%H:%M}。'
+                    )
+            if check_summary:
+                earliest_scan = ready + jitter + workbench_lead
+                if scan < earliest_scan:
+                    return (
+                        f'晚报扫描设定时间 {scan_time} 早于允许时间：'
+                        f'工作台需在开网后 {NETWORK_READY_DELAY_MINUTES} 分钟、'
+                        f'预留下随机偏移与 {int(workbench_lead.total_seconds() // 60)} '
+                        f'分钟触发提前量，最早只能设为 {earliest_scan:%H:%M}。'
+                    )
 
         if disable_enabled:
-            if morning + jitter >= disable:
+            if check_morning and morning + jitter >= disable:
                 return (
                     f'早报设定时间 {morning_time} 晚于允许时间：'
                     f'叠加 ±5 分钟随机偏移后必须早于断网时间 '
                     f'{disable_time}。'
                 )
-            second_scan = scan + jitter + retry
-            if second_scan + datetime.timedelta(
-                minutes=SUMMARY_SCAN_WINDOW_MINUTES
-            ) > disable:
-                return (
-                    f'晚报扫描设定时间 {scan_time} 晚于允许时间：'
-                    f'第二次扫描窗口（约 {second_scan:%H:%M} 起 '
-                    f'{SUMMARY_SCAN_WINDOW_MINUTES} 分钟）可能超过断网时间 '
-                    f'{disable_time}。'
-                )
-            third_scan = disable - before
-            if third_scan <= second_scan:
-                return (
-                    f'断网前 {int(before.total_seconds() // 60)} 分钟的'
-                    f'第三次扫描（{third_scan:%H:%M}）必须晚于第二次扫描'
-                    f'（{second_scan:%H:%M}），请提前晚报扫描时间或调整断网时间。'
-                )
+            if check_summary:
+                second_scan = scan + jitter + retry
+                if second_scan + datetime.timedelta(
+                    minutes=SUMMARY_SCAN_WINDOW_MINUTES
+                ) > disable:
+                    return (
+                        f'晚报扫描设定时间 {scan_time} 晚于允许时间：'
+                        f'第二次扫描窗口（约 {second_scan:%H:%M} 起 '
+                        f'{SUMMARY_SCAN_WINDOW_MINUTES} 分钟）可能超过断网时间 '
+                        f'{disable_time}。'
+                    )
+                third_scan = disable - before
+                if third_scan <= second_scan:
+                    return (
+                        f'断网前 {int(before.total_seconds() // 60)} 分钟的'
+                        f'第三次扫描（{third_scan:%H:%M}）必须晚于第二次扫描'
+                        f'（{second_scan:%H:%M}），请提前晚报扫描时间或调整断网时间。'
+                    )
         return ''
 
     # ---------------- 每日发送时间随机偏移（±5 分钟，按日固定） ----------------
@@ -1681,6 +1766,11 @@ class MailService:
             day = parse_iso_date(item.date)
             if day is not None:
                 start, end = self.get_network_window(day)
+                if start > end:
+                    return None, (
+                        f'今日联网窗口配置异常（开网+5 分钟 {start:%H:%M} '
+                        f'晚于断网 {end:%H:%M}）'
+                    )
                 if effective > end:
                     return None, (
                         f'实际发送时间 {effective:%H:%M} 超出今日联网窗口'
@@ -1719,17 +1809,27 @@ class MailService:
         return [(1, slot1), (2, slot2), (3, slot3)]
 
     def get_today_send_times(self) -> dict:
-        """返回今日早报/晚报实际发送时间（设定时间 + 当天固定随机偏移）。"""
+        """返回今日早报/晚报实际发送时间（设定时间 + 当天固定随机偏移 + 联网窗口夹紧）。"""
         cfg = self.snapshot_config()
         today = datetime.date.today()
+        today_str = today.isoformat()
         slots = self._summary_scan_schedule(cfg, today)
+        first_morning: Optional[datetime.datetime] = None
+        if self.schedule_store is not None:
+            morning_item = (
+                self.schedule_store.get(make_slot_id(today_str, 'morning'))
+                or self.schedule_store.default_item(today_str, 'morning')
+            )
+            adjusted, _ = self._window_adjusted_send_moment(morning_item)
+            first_morning = (
+                adjusted
+                if adjusted is not None
+                else self._effective_send_moment(morning_item)
+            )
         return {
-            'morning_offset': self._daily_jitter(
-                today.isoformat(), 'morning'
-            ),
-            'afternoon_offset': self._daily_jitter(
-                today.isoformat(), 'afternoon'
-            ),
+            'morning_offset': self._daily_jitter(today_str, 'morning'),
+            'afternoon_offset': self._daily_jitter(today_str, 'afternoon'),
+            'first_morning': first_morning,
             'first_afternoon': slots[0][1] if slots else None,
         }
 
@@ -1788,9 +1888,6 @@ class MailService:
                     if '已提取并发送' in detail or '已发送' in detail
                     else 'missed'
                 )
-            elif sent_today:
-                status = 'skipped'
-                detail = '今日日报已发送，自动跳过'
             elif slot_no in done_slots:
                 status = 'missed'
                 detail = '未检测到今日草稿'
@@ -2032,6 +2129,10 @@ class MailService:
         today_str = datetime.date.today().isoformat()
         with self._lock:
             if key == 'missed_report':
+                dismissed_target = (
+                    self.state.unresolved_missed_report_date or today_str
+                )
+                self.state.dismissed_missed_report_date = dismissed_target
                 self.state.unresolved_missed_report_date = ''
             elif key == 'morning_missed':
                 self.state.dismissed_morning_missed_date = today_str
@@ -2074,7 +2175,8 @@ class MailService:
         with self._lock:
             config = replace(self.config)
 
-        # 本地提醒检测无需网络，断网状态下也能正常提示
+        # 本地提醒检测无需网络，断网状态下也能正常检测并提示未发送日报
+        self._check_summary_missed_local(config, now)
         self._check_and_emit_alerts(now)
 
         if not (
@@ -2116,19 +2218,30 @@ class MailService:
 
     def _flush_outbox(self, config: MailConfig) -> None:
         with self._lock:
-            pending = list(self.state.outbox)
+            for item in self.state.outbox:
+                if not item.get('id'):
+                    item['id'] = uuid.uuid4().hex
+            pending = [dict(item) for item in self.state.outbox]
         if not pending:
             return
+        processed_ids = {str(item['id']) for item in pending}
 
         remaining: list[dict] = []
         failed = False
         for index, item in enumerate(pending):
+            target_to = str(item.get('to') or '').strip()
+            if not target_to:
+                log(
+                    '【安全拦截】系统通知队列项缺少收件人，已丢弃'
+                    f'（禁止回退领导列表）: {item.get("subject")}'
+                )
+                continue
             try:
                 send_mail(
                     config,
                     str(item.get('subject') or ''),
                     str(item.get('body') or ''),
-                    to=str(item.get('to') or '') or None,
+                    to=target_to,
                 )
                 log(f'系统邮件发送成功: {item.get("subject")}')
             except Exception as exc:
@@ -2149,7 +2262,12 @@ class MailService:
                 break
 
         with self._lock:
-            self.state.outbox = remaining[-MAX_OUTBOX:]
+            newly_added = [
+                item
+                for item in self.state.outbox
+                if str(item.get('id') or '') not in processed_ids
+            ]
+            self.state.outbox = (remaining + newly_added)[-MAX_OUTBOX:]
             save_mail_state(self.state, self.state_path)
         if failed:
             self._next_flush = time.monotonic() + 300
@@ -2169,7 +2287,7 @@ class MailService:
             current_now
             + datetime.timedelta(seconds=SEND_JITTER_MAX_SECONDS)
         )
-        due = []
+        due: list[tuple[ScheduledMail, datetime.datetime]] = []
         for item in candidates:
             effective, reason = self._window_adjusted_send_moment(item)
             if effective is None:
@@ -2181,21 +2299,12 @@ class MailService:
                     )
                 continue
             if effective <= current_now:
-                due.append(item)
+                due.append((item, effective))
         if not due:
             return
 
         failed = False
-        for item in due[:10]:
-            effective_moment, reason = self._window_adjusted_send_moment(item)
-            if effective_moment is None:
-                if reason:
-                    store.mark_missed(item.id, reason)
-                    log(
-                        f'【联网时间限制】{item.date} '
-                        f'{item.slot_label()}: {reason}，已标记错过'
-                    )
-                continue
+        for item, effective_moment in due[:10]:
             if current_now - effective_moment > datetime.timedelta(
                 hours=GRACE_HOURS
             ):
@@ -2300,9 +2409,11 @@ class MailService:
             self.state.workbench_last_result_at = stamp
             save_mail_state(self.state, self.state_path)
 
-    def _workbench_auth_locked(self) -> bool:
+    def _workbench_auth_locked(
+        self, day: Optional[datetime.date] = None
+    ) -> bool:
         """当日认证失败达到上限后，停止继续尝试，避免锁死公司账号。"""
-        today = datetime.date.today().isoformat()
+        today = (day or datetime.date.today()).isoformat()
         with self._lock:
             return (
                 self.state.workbench_auth_fail_date == today
@@ -2355,7 +2466,7 @@ class MailService:
             or not cfg.workbench_password_enc.strip()
         ):
             return False
-        if self._workbench_auth_locked():
+        if self._workbench_auth_locked(today):
             return False
         is_work, _ = self.get_day_work_status(today, cfg)
         if not is_work:
@@ -2459,12 +2570,26 @@ class MailService:
         """获取工作台证书 SHA-256 指纹（不发送账号密码）。"""
         return fetch_cert_fingerprint((base_url or '').strip())
 
-    def trigger_workbench_now(self) -> dict:
-        """手动触发一次工作台日志邮件（仅发到本人邮箱，不占用晚报硬锁）。"""
-        cfg = self.snapshot_config()
-        if not cfg.workbench_base_url.strip() or not (
-            cfg.workbench_username.strip()
-        ) or not (cfg.workbench_password_enc.strip()):
+    def trigger_workbench_now(
+        self,
+        config: Optional[MailConfig] = None,
+        workbench_password: Optional[str] = None,
+    ) -> dict:
+        """手动触发一次工作台日志邮件（仅发到本人邮箱，不占用晚报硬锁）。
+
+        可选传入临时 config / workbench_password 用于设置页测试，不隐式写盘。
+        """
+        cfg = replace(config) if config is not None else self.snapshot_config()
+        password = (
+            workbench_password
+            if workbench_password is not None
+            else self._workbench_password(cfg)
+        )
+        if (
+            not cfg.workbench_base_url.strip()
+            or not cfg.workbench_username.strip()
+            or not password
+        ):
             raise WorkbenchError(
                 '请先在「系统设置 → 日报扫描与提醒规则」填写工作台地址、'
                 '账号与密码并保存'
@@ -2472,7 +2597,7 @@ class MailService:
         if self._workbench_auth_locked():
             raise WorkbenchError(
                 f'今日工作台认证失败已达 {WORKBENCH_MAX_AUTH_FAILURES} 次，'
-                '已停止重试，请检查账号/密码'
+                '已停止重试；如已修改账号或密码，请先点击「保存扫描与提醒规则」重置计数后再试'
             )
         with self._lock:
             if self._workbench_inflight:
@@ -2483,7 +2608,7 @@ class MailService:
             result = trigger_work_log(
                 cfg.workbench_base_url,
                 cfg.workbench_username,
-                self._workbench_password(cfg),
+                password,
                 email,
                 day=datetime.date.today(),
                 cert_pin=cfg.workbench_cert_sha256,
@@ -2504,13 +2629,100 @@ class MailService:
         return result
 
     # ---------------- 傍晚 3 次精准扫描实现 ----------------
-    def _reset_scan_state_if_new_day(self, today_str: str) -> None:
+    def _record_missed_report_locked(self, target_date: str) -> bool:
+        """在未手动关闭的前提下记录未发送日报告警日期。"""
+        if not target_date:
+            return False
+        if self.state.dismissed_missed_report_date == target_date:
+            return False
+        if self.state.unresolved_missed_report_date == target_date:
+            return False
+        self.state.unresolved_missed_report_date = target_date
+        save_mail_state(self.state, self.state_path)
+        return True
+
+    def _reset_scan_state_if_new_day(
+        self,
+        today_str: str,
+        config: Optional[MailConfig] = None,
+    ) -> None:
+        prev_date_str = ''
         with self._lock:
-            if self.state.summary_scan_date != today_str:
-                self.state.summary_scan_date = today_str
-                self.state.summary_scan_slots_done = []
-                self.state.summary_scan_results = {}
-                save_mail_state(self.state, self.state_path)
+            if self.state.summary_scan_date == today_str:
+                return
+            if (
+                self.state.summary_scan_date
+                and self.state.summary_scan_date < today_str
+            ):
+                prev_date_str = self.state.summary_scan_date
+            self.state.summary_scan_date = today_str
+            self.state.summary_scan_slots_done = []
+            self.state.summary_scan_results = {}
+            save_mail_state(self.state, self.state_path)
+
+        if not prev_date_str:
+            return
+        cfg = config if config is not None else self.snapshot_config()
+        if not cfg.summary_enabled or self.schedule_store is None:
+            return
+        prev_day = parse_iso_date(prev_date_str)
+        if prev_day is None:
+            return
+        is_work, _ = self.get_day_work_status(prev_day, cfg)
+        if not is_work:
+            return
+        if self.is_daily_slot_sent(prev_date_str, 'afternoon'):
+            return
+        if self.has_manual_scheduled_afternoon(prev_date_str):
+            return
+        with self._lock:
+            if self._record_missed_report_locked(prev_date_str):
+                log(
+                    f'【日报告警】上个工作日（{prev_date_str}）未发送日报，'
+                    '已补记跨夜常驻提醒。'
+                )
+
+    def _check_summary_missed_local(
+        self, config: MailConfig, now: datetime.datetime
+    ) -> None:
+        """纯本地检测：即便断网或超出联网窗口，也能在过第 3 次扫描窗口后触发提醒。"""
+        if not config.summary_enabled or self.schedule_store is None:
+            return
+        today = now.date()
+        today_str = today.isoformat()
+        self._reset_scan_state_if_new_day(today_str, config=config)
+
+        is_work, _ = self.get_day_work_status(today, config)
+        if not is_work:
+            return
+        if self.is_daily_slot_sent(today_str, 'afternoon'):
+            return
+        if self.has_manual_scheduled_afternoon(today_str):
+            return
+
+        schedule = self._summary_scan_schedule(config, today)
+        if not schedule:
+            return
+        with self._lock:
+            done_slots = (
+                set(self.state.summary_scan_slots_done)
+                if self.state.summary_scan_date == today_str
+                else set()
+            )
+        last_slot_dt = schedule[-1][1]
+        all_finished = (
+            3 in done_slots
+            or now
+            > last_slot_dt
+            + datetime.timedelta(minutes=SUMMARY_SCAN_WINDOW_MINUTES)
+        )
+        if all_finished:
+            with self._lock:
+                if self._record_missed_report_locked(today_str):
+                    log(
+                        f'【日报告警】今日（{today_str}）3 次扫描窗口已结束且未发送日报，'
+                        '已触发右下角常驻提醒。'
+                    )
 
     def _run_scheduled_summary_scans(
         self,
@@ -2521,7 +2733,7 @@ class MailService:
         current_now = now or datetime.datetime.now()
         today = current_now.date()
         today_str = today.isoformat()
-        self._reset_scan_state_if_new_day(today_str)
+        self._reset_scan_state_if_new_day(today_str, config=config)
 
         # 周末与法定节假日自动跳过全部 3 次日报扫描
         is_work, _ = self.get_day_work_status(today, config)
@@ -2608,9 +2820,7 @@ class MailService:
             today_str, 'afternoon'
         ):
             with self._lock:
-                if self.state.unresolved_missed_report_date != today_str:
-                    self.state.unresolved_missed_report_date = today_str
-                    save_mail_state(self.state, self.state_path)
+                if self._record_missed_report_locked(today_str):
                     log(
                         f'【日报告警】今日（{today_str}）3 次扫描均未发送日报，'
                         '已触发右下角常驻提醒。'
@@ -2763,6 +2973,9 @@ class MailService:
             log(f'【安全拦截】今日日报内容不合格，已拒绝发送: {reason}')
             return False, f'内容校验拦截: {reason}'
 
+        if self.has_manual_scheduled_afternoon(today_str):
+            return False, '定时计划已填写今日晚报，优先按定时计划发送'
+
         slot_id = make_slot_id(today_str, 'afternoon')
         recipient = (
             config.summary_to.strip() or config.mail_to.strip()
@@ -2777,13 +2990,22 @@ class MailService:
             body=extracted.body,
             status='pending',
         )
-        if self.schedule_store is not None:
-            self.schedule_store.upsert(item)
 
+        # 不在发送前写入 schedule_store，避免 SMTP 临时失败把自动扫描草稿
+        # 留在定时计划中导致第 2/3 次自动扫描被误判为“手写晚报”而跳过。
         sent_ok, sent_msg = self.send_scheduled_item_strict(
             config, item, now=current_now
         )
         if sent_ok:
+            if self.schedule_store is not None:
+                self.schedule_store.upsert(
+                    replace(
+                        item,
+                        status='sent',
+                        sent_at=current_now.strftime('%Y-%m-%d %H:%M:%S'),
+                        last_error='',
+                    )
+                )
             if hasattr(self.daemon, 'notify'):
                 try:
                     self.daemon.notify(
@@ -3030,70 +3252,106 @@ class MailService:
             known_ids = self.history_store.known_message_ids()
             matched = 0
             saved = 0
-            for uid in uids:
+            batch_size = 50
+            for start in range(0, len(uids), batch_size):
+                chunk = uids[start:start + batch_size]
+                headers_by_uid: dict[int, bytes] = {}
                 try:
-                    typ, hdr_data = connection.uid(
+                    uid_set = ','.join(str(u) for u in chunk)
+                    typ, hdr_batch = connection.uid(
                         'FETCH',
-                        str(uid),
-                        '(BODY.PEEK[HEADER.FIELDS '
+                        uid_set,
+                        '(UID BODY.PEEK[HEADER.FIELDS '
                         '(SUBJECT TO DATE MESSAGE-ID)])',
                     )
-                    if typ != 'OK':
-                        continue
-                    hdr_raw = b''.join(
-                        part[1]
-                        for part in hdr_data
-                        if isinstance(part, tuple) and len(part) >= 2
-                    )
-                    if not hdr_raw:
-                        continue
-                    hdr_msg = BytesParser(
-                        policy=default_policy
-                    ).parsebytes(hdr_raw)
-                    subj = str(
-                        hdr_msg.get('Subject', '') or ''
-                    ).strip()
-                    if not any(
-                        kw in subj
-                        for kw in ('工作计划', '工作总结', '日报', '早报', '晚报')
-                    ):
-                        continue
-                    if '[autonetguard]' in subj.lower() or '[draft]' in subj.lower():
-                        continue
-                    msg_id = str(
-                        hdr_msg.get('Message-ID', '') or ''
-                    ).strip()
-                    if msg_id and msg_id in known_ids:
-                        matched += 1
-                        continue
+                    if typ == 'OK' and hdr_batch:
+                        headers_by_uid = _parse_batch_header_fetch(hdr_batch)
+                except Exception:
+                    headers_by_uid = {}
 
-                    typ, full_data = connection.uid(
-                        'FETCH', str(uid), '(BODY.PEEK[])'
-                    )
-                    if typ != 'OK':
-                        continue
-                    full_raw = b''.join(
-                        part[1]
-                        for part in full_data
-                        if isinstance(part, tuple) and len(part) >= 2
-                    )
-                    if not full_raw:
-                        continue
-                    full_msg = BytesParser(
-                        policy=default_policy
-                    ).parsebytes(full_raw)
-                    record = classify_sent_report(full_msg)
-                    if record is None:
-                        continue
-                    matched += 1
-                    if self.history_store.upsert(
-                        record,
-                        prefer_existing_auto=True,
-                        persist=False,
-                    ):
-                        saved += 1
-                except Exception as exc:
-                    log(f'同步已发送 UID {uid} 失败: {exc}')
+                # 少数 IMAP 实现不兼容批量返回时，自动降级为单封拉取该分片
+                if not headers_by_uid and chunk:
+                    for uid in chunk:
+                        try:
+                            typ, hdr_data = connection.uid(
+                                'FETCH',
+                                str(uid),
+                                '(BODY.PEEK[HEADER.FIELDS '
+                                '(SUBJECT TO DATE MESSAGE-ID)])',
+                            )
+                            if typ != 'OK':
+                                continue
+                            hdr_raw = b''.join(
+                                part[1]
+                                for part in hdr_data
+                                if isinstance(part, tuple) and len(part) >= 2
+                            )
+                            if hdr_raw:
+                                headers_by_uid[uid] = hdr_raw
+                        except Exception as exc:
+                            log(f'同步已发送 UID {uid} 拉取邮件头失败: {exc}')
+
+                for uid in chunk:
+                    try:
+                        hdr_raw = headers_by_uid.get(uid)
+                        if not hdr_raw:
+                            continue
+                        hdr_msg = BytesParser(
+                            policy=default_policy
+                        ).parsebytes(hdr_raw)
+                        subj = str(
+                            hdr_msg.get('Subject', '') or ''
+                        ).strip()
+                        if not any(
+                            kw in subj
+                            for kw in (
+                                '工作计划',
+                                '工作总结',
+                                '日报',
+                                '早报',
+                                '晚报',
+                            )
+                        ):
+                            continue
+                        if (
+                            '[autonetguard]' in subj.lower()
+                            or '[draft]' in subj.lower()
+                        ):
+                            continue
+                        msg_id = str(
+                            hdr_msg.get('Message-ID', '') or ''
+                        ).strip()
+                        if msg_id and msg_id in known_ids:
+                            matched += 1
+                            continue
+
+                        typ, full_data = connection.uid(
+                            'FETCH', str(uid), '(BODY.PEEK[])'
+                        )
+                        if typ != 'OK':
+                            continue
+                        full_raw = b''.join(
+                            part[1]
+                            for part in full_data
+                            if isinstance(part, tuple) and len(part) >= 2
+                        )
+                        if not full_raw:
+                            continue
+                        full_msg = BytesParser(
+                            policy=default_policy
+                        ).parsebytes(full_raw)
+                        record = classify_sent_report(full_msg)
+                        if record is None:
+                            continue
+                        matched += 1
+                        if self.history_store.upsert(
+                            record,
+                            prefer_existing_auto=True,
+                            persist=False,
+                        ):
+                            saved += 1
+                    except Exception as exc:
+                        log(f'同步已发送 UID {uid} 失败: {exc}')
 
             self.history_store.mark_synced_now()
             stats = self.history_store.stats()
@@ -3373,7 +3631,11 @@ class MailService:
             if not is_valid_hhmm(value):
                 return '时间格式应为 HH:MM（例如 21:47）。'
             value = normalize_hhmm(value)
+            err = self._validate_command_daily_time('disable', value)
+            if err:
+                return f'拒绝修改断网时间：{err}'
             daemon.set_daily_time('disable', value)
+            self.wake()
             return (
                 f'已将每日断网时间设置为 {value}。\n'
                 + self._status_context()
@@ -3390,13 +3652,47 @@ class MailService:
             if not is_valid_hhmm(value):
                 return '时间格式应为 HH:MM（例如 08:00）。'
             value = normalize_hhmm(value)
+            err = self._validate_command_daily_time('enable', value)
+            if err:
+                return f'拒绝修改开网时间：{err}'
             daemon.set_daily_time('enable', value)
+            self.wake()
             return (
                 f'已将每日开网时间设置为 {value}。\n'
                 + self._status_context()
             )
 
         return '未识别的命令。\n\n' + self._command_help()
+
+    def _validate_command_daily_time(self, kind: str, value: str) -> str:
+        daemon = self.daemon
+        if not hasattr(daemon, 'config') or not hasattr(daemon, '_lock'):
+            return ''
+        with daemon._lock:
+            net_cfg = replace(daemon.config)
+        mail_cfg = self.snapshot_config()
+        morning_time = (
+            self.schedule_store.snapshot_settings().morning_time
+            if self.schedule_store is not None
+            else '08:00'
+        )
+        return self.validate_online_schedule(
+            enable_enabled=net_cfg.daily_enable_enabled,
+            enable_time=value if kind == 'enable' else net_cfg.enable_time,
+            disable_enabled=net_cfg.daily_disable_enabled,
+            disable_time=value if kind == 'disable' else net_cfg.disable_time,
+            morning_time=morning_time,
+            scan_time=mail_cfg.summary_scan_time,
+            retry_minutes=mail_cfg.summary_retry_minutes,
+            workbench_minutes=(
+                mail_cfg.workbench_trigger_minutes
+                if mail_cfg.workbench_enabled
+                else 0
+            ),
+            before_disable_minutes=mail_cfg.summary_before_disable_minutes,
+            check_morning=mail_cfg.smtp_enabled,
+            check_summary=mail_cfg.summary_enabled,
+        )
 
     @staticmethod
     def _command_help() -> str:
@@ -3436,11 +3732,17 @@ class MailService:
     def send_test(
         self, config: MailConfig, smtp_password: Optional[str] = None
     ) -> str:
+        from_addr = parseaddr(config.mail_from.strip())[1].strip()
         safe_to = (
             config.smtp_username.strip()
             or config.notify_to.strip()
-            or config.mail_to.strip()
+            or from_addr
         )
+        if not safe_to:
+            raise MailError(
+                '未配置本人邮箱或系统通知收件人，拒绝发送测试邮件'
+                '（严禁回退汇报收件人列表）'
+            )
         body = (
             '这是一封来自 AutoNetGuard 的自检测试邮件（仅发给本人邮箱）。\n'
             f'主机: {socket.gethostname()}\n'

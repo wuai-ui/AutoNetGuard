@@ -90,6 +90,24 @@ def main() -> None:
     root.update()
     assert query_calls['n'] == 1, '重复进入历史日报页不应重新查询'
 
+    # 新增一条归档记录后版本号递增，自动刷新应触发一次查询，之后继续走缓存
+    daemon.history_store.upsert(
+        HistoryRecord(
+            date='2026-12-01',
+            kind='morning',
+            subject='工作计划[2026-12-01]',
+            sent_at='2026-12-01 08:02:00',
+            body='新归档测试内容',
+        )
+    )
+    win._maybe_auto_refresh_history()
+    root.update()
+    assert query_calls['n'] == 2, query_calls
+    assert len(win._history_filtered_items) == 46
+    win._maybe_auto_refresh_history()
+    root.update()
+    assert query_calls['n'] == 2, '版本号未变时不应重复查询'
+
     # 测试右下角常驻提醒弹窗渲染
     popup.update_alerts(
         [

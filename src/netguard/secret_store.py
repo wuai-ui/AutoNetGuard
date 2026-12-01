@@ -35,8 +35,12 @@ def unprotect_secret(encoded: str, description: str) -> str:
 
 def encode_for_storage(text: str, description: str) -> str:
     """把 JSON 文本转为 DPAPI 密文；失败时退回明文，避免影响可用性。"""
-    encoded = protect_secret(text, description)
-    return encoded or text
+    try:
+        encoded = protect_secret(text, description)
+        return encoded or text
+    except Exception as exc:
+        log(f'加密本地数据失败（{description}），降级为明文保存: {exc}')
+        return text
 
 
 def decode_from_storage(text: str, description: str) -> str:

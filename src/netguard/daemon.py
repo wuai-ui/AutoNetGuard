@@ -467,7 +467,7 @@ class NetGuardDaemon:
                     f'{self.RETRY_MINUTES} 分钟后会自动重试。',
                 )
                 self.mail.notify(
-                    'error',
+                    'errors',
                     '[AutoNetGuard] 自动断网失败',
                     f'自动断网执行失败：{message}\n'
                     f'{self.RETRY_MINUTES} 分钟后会自动重试。\n\n'
@@ -544,7 +544,7 @@ class NetGuardDaemon:
                     f'{self.RETRY_MINUTES} 分钟后会自动重试。',
                 )
                 self.mail.notify(
-                    'error',
+                    'errors',
                     '[AutoNetGuard] 自动开网失败',
                     f'自动开网执行失败：{message}\n'
                     f'{self.RETRY_MINUTES} 分钟后会自动重试。\n\n'

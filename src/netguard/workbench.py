@@ -91,6 +91,8 @@ def _http_json(
     parts = urllib.parse.urlsplit(url)
     if parts.scheme != 'https':
         raise WorkbenchError('为保护账号密码，工作台地址必须使用 https')
+    if not parts.hostname:
+        raise WorkbenchError('工作台地址无效，请检查主机名')
     kwargs = {'timeout': timeout, 'context': _ssl_context(pin)}
     path = parts.path or '/'
     if parts.query:
@@ -426,6 +428,8 @@ def fetch_cert_fingerprint(base_url: str, *, timeout: int = 20) -> str:
     if not base.startswith('https://'):
         raise WorkbenchError('工作台地址必须使用 https')
     parts = urllib.parse.urlsplit(base)
+    if not parts.hostname:
+        raise WorkbenchError('工作台地址无效，请检查主机名')
     connection = http.client.HTTPSConnection(
         parts.hostname,
         parts.port,

@@ -306,6 +306,55 @@ class MailConfigTests(unittest.TestCase):
             reloaded = load_mail_state(base / 'mail_state.json')
             self.assertEqual(len(reloaded.outbox), MAX_OUTBOX)
 
+    def test_notify_errors_kind_and_alias(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            service = MailService(
+                FakeDaemon(),
+                base / 'mail.ini',
+                base / 'mail_state.json',
+            )
+            config = MailConfig(
+                smtp_enabled=True,
+                smtp_host='smtp.example.com',
+                smtp_username='a@example.com',
+                mail_to='boss@example.com',
+                notify_errors=True,
+            )
+            service.update_config(config, 'pw', None)
+            service.notify('error', '兼容旧别名告警', 'body 1')
+            service.notify('errors', '标准字段告警', 'body 2')
+            self.assertEqual(len(service.state.outbox), 2)
+            self.assertEqual(service.state.outbox[0]['to'], 'a@example.com')
+
+    def test_flush_outbox_preserves_concurrently_enqueued_items(self) -> None:
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            service = MailService(
+                FakeDaemon(),
+                base / 'mail.ini',
+                base / 'mail_state.json',
+            )
+            config = MailConfig(
+                smtp_enabled=True,
+                smtp_host='smtp.example.com',
+                smtp_username='a@example.com',
+                notify_warning=True,
+            )
+            service.update_config(config, 'pw', None)
+            service.notify('warning', '第一封', 'body 1')
+
+            def send_and_enqueue(*args, **kwargs):
+                service.notify('warning', '并发新入队', 'body 2')
+
+            with patch('netguard.mail.send_mail', side_effect=send_and_enqueue):
+                service._flush_outbox(config)
+
+            self.assertEqual(len(service.state.outbox), 1)
+            self.assertEqual(service.state.outbox[0]['subject'], '并发新入队')
+
 
 class CommandTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -389,6 +438,25 @@ class CommandTests(unittest.TestCase):
     def test_execute_unknown(self) -> None:
         result = self.service._execute_command('删除全部文件')
         self.assertIn('未识别的命令', result)
+        self.assertEqual(self.daemon.calls, [])
+
+    def test_execute_set_times_validates_online_window(self) -> None:
+        from netguard.config import GuardConfig, RuntimeState
+
+        self.daemon._lock = threading.RLock()
+        self.daemon.config = GuardConfig(
+            daily_enable_enabled=True,
+            enable_time='07:30',
+            daily_disable_enabled=True,
+            disable_time='19:30',
+        )
+        self.daemon.state = RuntimeState()
+        self.service.config.smtp_enabled = True
+        self.service.config.summary_enabled = True
+        self.service.config.summary_scan_time = '18:30'
+
+        reply = self.service._execute_command('设置断网 18:00')
+        self.assertIn('拒绝修改断网时间', reply)
         self.assertEqual(self.daemon.calls, [])
 
     def test_build_message(self) -> None:

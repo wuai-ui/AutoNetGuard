@@ -11,6 +11,7 @@ from __future__ import annotations
 import datetime as dt
 import json
 import os
+import shutil
 import threading
 import uuid
 from dataclasses import asdict, dataclass, replace
@@ -163,22 +164,42 @@ class ScheduleStore:
         self._lock = threading.RLock()
         self.settings = ScheduleSettings()
         self.items: dict[str, ScheduledMail] = {}
+        self._load_failed = False
         self._load()
 
     # ---------------- 持久化 ----------------
+    def _backup_corrupt_file(self) -> None:
+        try:
+            stamp = dt.datetime.now().strftime('%Y%m%d%H%M%S')
+            backup = self.path.with_name(
+                f'{self.path.name}.corrupt.{stamp}.bak'
+            )
+            if not backup.exists():
+                shutil.copy2(self.path, backup)
+                log(f'已备份无法解析的定时邮件文件至: {backup.name}')
+        except Exception as exc:
+            log(f'备份损坏的定时邮件文件失败: {exc}')
+
     def _load(self) -> None:
         if not self.path.exists():
             return
         try:
             raw_text = self.path.read_text(encoding='utf-8')
+            if not raw_text.strip():
+                return
             text = decode_from_storage(
                 raw_text, 'AutoNetGuard Scheduled Mails'
             )
             data = json.loads(text)
         except Exception as exc:
-            log(f'读取定时邮件失败: {exc}')
+            self._load_failed = True
+            log(f'读取定时邮件失败（已保护原文件不被空数据覆盖）: {exc}')
+            self._backup_corrupt_file()
             return
         if not isinstance(data, dict):
+            self._load_failed = True
+            log('定时邮件文件结构异常，已保护原文件不被空数据覆盖')
+            self._backup_corrupt_file()
             return
         raw_settings = data.get('settings')
         if isinstance(raw_settings, dict):
@@ -216,6 +237,12 @@ class ScheduleStore:
 
     def save(self) -> None:
         with self._lock:
+            if self._load_failed and not self.items:
+                log(
+                    '跳过保存定时邮件：启动加载曾失败且当前为空，'
+                    '防止覆盖原加密文件'
+                )
+                return
             data = {
                 'settings': asdict(self.settings),
                 'items': [
@@ -235,6 +262,7 @@ class ScheduleStore:
                 )
                 temp.write_text(content, encoding='utf-8')
                 os.replace(temp, self.path)
+                self._load_failed = False
             except Exception as exc:
                 log(f'保存定时邮件失败: {exc}')
 
