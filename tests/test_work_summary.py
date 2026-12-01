@@ -69,6 +69,17 @@ class _DummyDaemon:
 
 
 class TestWorkSummaryAndSafetyLocks(unittest.TestCase):
+    def setUp(self) -> None:
+        # 默认固定为 0 偏移，避免随机发送时间影响既有时间断言；
+        # 随机偏移相关测试会在方法内覆盖该 patch。
+        self._jitter_patcher = patch(
+            'netguard.mail._random_send_offset_seconds',
+            return_value=0,
+        )
+        self._jitter_patcher.start()
+        self.addCleanup(self._jitter_patcher.stop)
+
+
     def test_html_to_text_and_strip_single_project(self) -> None:
         raw_html = (
             '项目名称：示例产品日常研发2026<br>'
@@ -768,6 +779,222 @@ class TestWorkSummaryAndSafetyLocks(unittest.TestCase):
                 '2026-12-01', svc.state.afternoon_sent_dates
             )
 
+    def test_daily_send_jitter_is_fixed_and_applied(self) -> None:
+        """每日随机偏移在 ±5 分钟内、当天固定，并叠加到首次扫描时间。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg_path = root / 'mail.ini'
+            state_path = root / 'mail_state.json'
+            sched_path = root / 'scheduled_mails.json'
+            cfg = MailConfig(
+                smtp_enabled=True,
+                smtp_username='me@example.com',
+                mail_to='team@example.com',
+                summary_enabled=True,
+                summary_scan_time='18:30',
+            )
+            save_mail_config(cfg, cfg_path)
+            store = ScheduleStore(sched_path)
+            svc = MailService(_DummyDaemon(), cfg_path, state_path, store)
+
+            with patch(
+                'netguard.mail._random_send_offset_seconds',
+                return_value=180,
+            ):
+                self.assertEqual(
+                    svc._daily_jitter('2026-12-02', 'morning'), 180
+                )
+                slots = svc._summary_scan_schedule(
+                    cfg, dt.date(2026, 12, 2)
+                )
+            self.assertEqual(slots[0][1].strftime('%H:%M'), '18:33')
+            self.assertEqual(slots[1][1].strftime('%H:%M'), '18:43')
+
+            # 同一天重新加载仍使用已持久化的偏移，不会重新随机
+            reloaded = MailService(
+                _DummyDaemon(), cfg_path, state_path, store
+            )
+            with patch(
+                'netguard.mail._random_send_offset_seconds',
+                return_value=-240,
+            ) as mocked:
+                self.assertEqual(
+                    reloaded._daily_jitter('2026-12-02', 'morning'), 180
+                )
+                mocked.assert_not_called()
+
+    def test_scheduled_send_honors_daily_jitter(self) -> None:
+        """早报实际发送时间 = 设定时间 + 当天固定随机偏移。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg_path = root / 'mail.ini'
+            state_path = root / 'mail_state.json'
+            sched_path = root / 'scheduled_mails.json'
+            cfg = MailConfig(
+                smtp_enabled=True,
+                smtp_username='me@example.com',
+                mail_to='team@example.com',
+            )
+            save_mail_config(cfg, cfg_path)
+            store = ScheduleStore(sched_path)
+            svc = MailService(_DummyDaemon(), cfg_path, state_path, store)
+            item = ScheduledMail(
+                id='2026-12-02|morning',
+                date='2026-12-02',
+                slot='morning',
+                scheduled_at='2026-12-02 08:00',
+                to='team@example.com',
+                subject='工作计划[2026-12-02]',
+                body='项目名称：示例项目\n一、主题：\n    1、今日计划',
+                status='pending',
+            )
+            store.upsert(item)
+
+            with patch(
+                'netguard.mail._random_send_offset_seconds',
+                return_value=180,
+            ), patch.object(
+                svc,
+                'send_scheduled_item_strict',
+                return_value=(True, 'ok'),
+            ) as mocked:
+                svc._process_scheduled(
+                    cfg, now=dt.datetime(2026, 12, 2, 8, 2)
+                )
+                mocked.assert_not_called()
+                svc._process_scheduled(
+                    cfg, now=dt.datetime(2026, 12, 2, 8, 3)
+                )
+                mocked.assert_called_once()
+
+    def test_scheduled_send_honors_negative_jitter(self) -> None:
+        """负偏移时实际发送早于设定时间。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg_path = root / 'mail.ini'
+            state_path = root / 'mail_state.json'
+            sched_path = root / 'scheduled_mails.json'
+            cfg = MailConfig(
+                smtp_enabled=True,
+                smtp_username='me@example.com',
+                mail_to='team@example.com',
+            )
+            save_mail_config(cfg, cfg_path)
+            store = ScheduleStore(sched_path)
+            svc = MailService(_DummyDaemon(), cfg_path, state_path, store)
+            item = ScheduledMail(
+                id='2026-12-03|morning',
+                date='2026-12-03',
+                slot='morning',
+                scheduled_at='2026-12-03 08:00',
+                to='team@example.com',
+                subject='工作计划[2026-12-03]',
+                body='项目名称：示例项目\n一、主题：\n    1、今日计划',
+                status='pending',
+            )
+            store.upsert(item)
+
+            with patch(
+                'netguard.mail._random_send_offset_seconds',
+                return_value=-180,
+            ), patch.object(
+                svc,
+                'send_scheduled_item_strict',
+                return_value=(True, 'ok'),
+            ) as mocked:
+                svc._process_scheduled(
+                    cfg, now=dt.datetime(2026, 12, 3, 7, 56)
+                )
+                mocked.assert_not_called()
+                svc._process_scheduled(
+                    cfg, now=dt.datetime(2026, 12, 3, 7, 57)
+                )
+                mocked.assert_called_once()
+
+    def test_effective_send_moment_clamped_within_date(self) -> None:
+        """极端时间 + 随机偏移不得跨到前一天/后一天。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg_path = root / 'mail.ini'
+            state_path = root / 'mail_state.json'
+            sched_path = root / 'scheduled_mails.json'
+            cfg = MailConfig(
+                smtp_enabled=True,
+                smtp_username='me@example.com',
+                mail_to='team@example.com',
+            )
+            save_mail_config(cfg, cfg_path)
+            svc = MailService(
+                _DummyDaemon(),
+                cfg_path,
+                state_path,
+                ScheduleStore(sched_path),
+            )
+            svc.state.send_jitter['2026-12-02'] = {
+                'morning': -300,
+                'afternoon': 300,
+            }
+            early = ScheduledMail(
+                id='2026-12-02|morning',
+                date='2026-12-02',
+                slot='morning',
+                scheduled_at='2026-12-02 00:02',
+                to='team@example.com',
+                subject='工作计划[2026-12-02]',
+                body='项目名称：示例项目\n一、主题：\n    1、今日计划',
+                status='pending',
+            )
+            late = ScheduledMail(
+                id='2026-12-02|afternoon',
+                date='2026-12-02',
+                slot='afternoon',
+                scheduled_at='2026-12-02 23:58',
+                to='team@example.com',
+                subject='工作总结[2026-12-02]',
+                body='项目名称：示例项目\n一、主题：\n    1、今日总结',
+                status='pending',
+            )
+            self.assertEqual(
+                svc._effective_send_moment(early),
+                dt.datetime(2026, 12, 2, 0, 0, 0),
+            )
+            self.assertEqual(
+                svc._effective_send_moment(late),
+                dt.datetime(2026, 12, 2, 23, 59, 59),
+            )
+
+    def test_today_send_times_report_jitter(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg_path = root / 'mail.ini'
+            state_path = root / 'mail_state.json'
+            sched_path = root / 'scheduled_mails.json'
+            cfg = MailConfig(
+                smtp_enabled=True,
+                smtp_username='me@example.com',
+                mail_to='team@example.com',
+                summary_enabled=True,
+                summary_scan_time='18:30',
+            )
+            save_mail_config(cfg, cfg_path)
+            svc = MailService(
+                _DummyDaemon(),
+                cfg_path,
+                state_path,
+                ScheduleStore(sched_path),
+            )
+            today_str = dt.date.today().isoformat()
+            svc.state.send_jitter[today_str] = {
+                'morning': 120,
+                'afternoon': -120,
+            }
+            info = svc.get_today_send_times()
+            self.assertEqual(info['morning_offset'], 120)
+            self.assertEqual(info['afternoon_offset'], -120)
+            self.assertEqual(
+                info['first_afternoon'].strftime('%H:%M'), '18:28'
+            )
+
     def test_history_range_filter_and_export(self) -> None:
         """测试历史日报按近一周/近一月/近一年/全部筛选以及导出 .md/.txt。"""
         from netguard.report_history import HistoryRecord
@@ -826,6 +1053,17 @@ class TestWorkSummaryAndSafetyLocks(unittest.TestCase):
             self.assertIn('五月晚报内容', md_text)
             self.assertIn('今日早报内容', txt_text)
             self.assertIn('今日晚报内容', txt_text)
+
+
+class TestSendJitterRandom(unittest.TestCase):
+    def test_offset_range_and_never_zero(self) -> None:
+        from netguard.mail import _random_send_offset_seconds
+
+        for _ in range(1000):
+            value = _random_send_offset_seconds()
+            self.assertGreaterEqual(value, -300)
+            self.assertLessEqual(value, 300)
+            self.assertGreaterEqual(abs(value), 15)
 
 
 if __name__ == '__main__':

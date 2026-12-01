@@ -17,6 +17,7 @@ import datetime
 import imaplib
 import json
 import os
+import random
 import re
 import smtplib
 import socket
@@ -62,9 +63,11 @@ from .work_summary import (
     ExtractedSummary,
     compute_summary_scan_schedule,
     contains_no_work_log_placeholder,
+    extract_email_body,
     extract_summary_from_message,
     matches_summary_mail,
     parse_summary_date_strict,
+    strip_excluded_sections,
     validate_summary_body,
 )
 from .workdays import day_status, next_workday, parse_iso_date
@@ -80,6 +83,26 @@ MAX_OUTBOX = 50
 MAX_ATTEMPTS = 20
 MAX_PROCESSED_IDS = 80
 MAX_SENT_DATE_HISTORY = 180
+SEND_JITTER_MAX_SECONDS = 300  # 发送时间随机偏移上限：设定时间前后 5 分钟
+SEND_JITTER_MIN_GAP_SECONDS = 15  # 避免随机到几乎与设定时间完全一致
+
+
+def _random_send_offset_seconds() -> int:
+    """生成 [-300, -15] 或 [15, 300] 秒的随机发送偏移。
+
+    不使用循环拒绝采样，避免任何情况下无法退出；同时避开 ±15 秒，
+    防止随机结果与设定时间几乎完全一致。
+    """
+    return random.choice(
+        (
+            random.randint(
+                -SEND_JITTER_MAX_SECONDS, -SEND_JITTER_MIN_GAP_SECONDS
+            ),
+            random.randint(
+                SEND_JITTER_MIN_GAP_SECONDS, SEND_JITTER_MAX_SECONDS
+            ),
+        )
+    )
 ERROR_LOG_INTERVAL = 600  # 秒，避免故障刷屏
 DEFAULT_PLAN_REMIND_TIME = '16:00'
 DEFAULT_PLAN_MIN_STOCK_DAYS = 1
@@ -226,6 +249,9 @@ class MailState:
     workbench_triggered_dates: list[str] = field(default_factory=list)
     workbench_last_result: str = ''
     workbench_last_result_at: str = ''
+
+    # 每日早报/晚报随机发送偏移（按日期固定，单位秒，范围 ±300）
+    send_jitter: dict[str, dict[str, int]] = field(default_factory=dict)
 
     # 常驻告警状态（必须手动关闭或补发成功后才清除）
     unresolved_missed_report_date: str = ''
@@ -629,6 +655,27 @@ def load_mail_state(path: Path = MAIL_STATE_FILE) -> MailState:
         data.get('workbench_last_result_at') or ''
     ).strip()
 
+    raw_jitter = data.get('send_jitter')
+    if isinstance(raw_jitter, dict):
+        cleaned_jitter: dict[str, dict[str, int]] = {}
+        for date_key, slots in raw_jitter.items():
+            if not isinstance(slots, dict):
+                continue
+            date_str = str(date_key).strip()
+            if not date_str:
+                continue
+            day_map: dict[str, int] = {}
+            for slot in ('morning', 'afternoon'):
+                try:
+                    value = int(slots.get(slot, 0))
+                except (TypeError, ValueError):
+                    continue
+                if -600 <= value <= 600:
+                    day_map[slot] = value
+            if day_map:
+                cleaned_jitter[date_str] = day_map
+        state.send_jitter = cleaned_jitter
+
     state.unresolved_missed_report_date = str(
         data.get('unresolved_missed_report_date') or ''
     ).strip()
@@ -993,6 +1040,10 @@ class MailService:
                 workbench_triggered_dates=list(
                     self.state.workbench_triggered_dates
                 ),
+                send_jitter={
+                    day: dict(slots)
+                    for day, slots in self.state.send_jitter.items()
+                },
             )
 
     def update_config(
@@ -1348,6 +1399,98 @@ class MailService:
             pass
         return None
 
+    # ---------------- 每日发送时间随机偏移（±5 分钟，按日固定） ----------------
+    def _daily_jitter(self, date_str: str, slot: str) -> int:
+        """返回某天早报/晚报的随机发送偏移（秒），首次访问时生成并持久化。"""
+        if slot not in ('morning', 'afternoon'):
+            return 0
+        with self._lock:
+            day_map = self.state.send_jitter.get(date_str)
+            if not isinstance(day_map, dict):
+                day_map = {}
+            if any(
+                key not in day_map
+                for key in ('morning', 'afternoon')
+            ):
+                for key in ('morning', 'afternoon'):
+                    if key not in day_map:
+                        day_map[key] = _random_send_offset_seconds()
+                self.state.send_jitter[date_str] = day_map
+                # 只保留最近 14 天，避免状态文件无限增长
+                try:
+                    cutoff = (
+                        datetime.date.fromisoformat(date_str)
+                        - datetime.timedelta(days=14)
+                    ).isoformat()
+                    self.state.send_jitter = {
+                        day: value
+                        for day, value in self.state.send_jitter.items()
+                        if day >= cutoff
+                    }
+                except ValueError:
+                    pass
+                save_mail_state(self.state, self.state_path)
+                day_map = self.state.send_jitter.get(date_str, day_map)
+            return int(day_map.get(slot, 0))
+
+    def _effective_send_moment(
+        self, item: ScheduledMail
+    ) -> Optional[datetime.datetime]:
+        """实际发送时刻 = 设定时间 + 当天随机偏移，并夹紧在邮件所属日期内。
+
+        夹紧用于防御 00:0x / 23:5x 等极端配置：随机偏移不会把邮件推到
+        前一天或后一天，避免与「禁止跨天补发」规则冲突。
+        """
+        moment = item.scheduled_dt()
+        if moment is None:
+            return None
+        effective = moment + datetime.timedelta(
+            seconds=self._daily_jitter(item.date, item.slot)
+        )
+        if item.slot in ('morning', 'afternoon'):
+            day = parse_iso_date(item.date)
+            if day is not None:
+                day_start = datetime.datetime.combine(
+                    day, datetime.time.min
+                )
+                day_end = (
+                    day_start
+                    + datetime.timedelta(days=1)
+                    - datetime.timedelta(seconds=1)
+                )
+                effective = max(day_start, min(effective, day_end))
+        return effective
+
+    def _summary_scan_schedule(
+        self, config: MailConfig, day: datetime.date
+    ) -> list[tuple[int, datetime.datetime]]:
+        """晚间 3 次扫描计划：首次扫描时间叠加当天固定随机偏移（±5 分钟）。"""
+        return compute_summary_scan_schedule(
+            day,
+            first_time_hhmm=config.summary_scan_time,
+            retry_minutes=config.summary_retry_minutes,
+            disable_dt=self._get_today_disable_dt(day),
+            before_disable_minutes=config.summary_before_disable_minutes,
+            first_offset_seconds=self._daily_jitter(
+                day.isoformat(), 'afternoon'
+            ),
+        )
+
+    def get_today_send_times(self) -> dict:
+        """返回今日早报/晚报实际发送时间（设定时间 + 当天固定随机偏移）。"""
+        cfg = self.snapshot_config()
+        today = datetime.date.today()
+        slots = self._summary_scan_schedule(cfg, today)
+        return {
+            'morning_offset': self._daily_jitter(
+                today.isoformat(), 'morning'
+            ),
+            'afternoon_offset': self._daily_jitter(
+                today.isoformat(), 'afternoon'
+            ),
+            'first_afternoon': slots[0][1] if slots else None,
+        }
+
     def get_today_summary_schedule(
         self, now: Optional[datetime.datetime] = None
     ) -> list[dict]:
@@ -1358,13 +1501,7 @@ class MailService:
         config = self.snapshot_config()
         state = self.snapshot_state()
         disable_dt = self._get_today_disable_dt(today)
-        slots = compute_summary_scan_schedule(
-            today,
-            first_time_hhmm=config.summary_scan_time,
-            retry_minutes=config.summary_retry_minutes,
-            disable_dt=disable_dt,
-            before_disable_minutes=config.summary_before_disable_minutes,
-        )
+        slots = self._summary_scan_schedule(config, today)
         sent_today = self.is_daily_slot_sent(today_str, 'afternoon')
         manual_today = (
             not sent_today
@@ -1781,16 +1918,26 @@ class MailService:
         if store is None:
             return
         current_now = now or datetime.datetime.now()
-        due = store.due_items(current_now)
+        # 先取未来 5 分钟内的待发项，再按「设定时间 + 当天随机偏移」过滤，
+        # 以支持负偏移（实际发送早于设定时间）的情况。
+        candidates = store.due_items(
+            current_now
+            + datetime.timedelta(seconds=SEND_JITTER_MAX_SECONDS)
+        )
+        due = []
+        for item in candidates:
+            effective = self._effective_send_moment(item)
+            if effective is not None and effective <= current_now:
+                due.append(item)
         if not due:
             return
 
         failed = False
         for item in due[:10]:
-            moment = item.scheduled_dt()
-            if moment is None:
+            effective_moment = self._effective_send_moment(item)
+            if effective_moment is None:
                 continue
-            if current_now - moment > datetime.timedelta(
+            if current_now - effective_moment > datetime.timedelta(
                 hours=GRACE_HOURS
             ):
                 store.mark_missed(
@@ -1833,13 +1980,7 @@ class MailService:
     def _workbench_scan_schedule(
         self, config: MailConfig, day: datetime.date
     ) -> list[tuple[int, datetime.datetime]]:
-        return compute_summary_scan_schedule(
-            day,
-            first_time_hhmm=config.summary_scan_time,
-            retry_minutes=config.summary_retry_minutes,
-            disable_dt=self._get_today_disable_dt(day),
-            before_disable_minutes=config.summary_before_disable_minutes,
-        )
+        return self._summary_scan_schedule(config, day)
 
     def get_workbench_trigger_dt(
         self,
@@ -2050,14 +2191,7 @@ class MailService:
         if self.has_manual_scheduled_afternoon(today_str):
             return 0
 
-        disable_dt = self._get_today_disable_dt(today)
-        schedule = compute_summary_scan_schedule(
-            today,
-            first_time_hhmm=config.summary_scan_time,
-            retry_minutes=config.summary_retry_minutes,
-            disable_dt=disable_dt,
-            before_disable_minutes=config.summary_before_disable_minutes,
-        )
+        schedule = self._summary_scan_schedule(config, today)
 
         with self._lock:
             done_slots = set(self.state.summary_scan_slots_done)
@@ -2217,6 +2351,17 @@ class MailService:
                     strict_subject_date=True,
                 )
                 if extracted is None:
+                    candidate_body = strip_excluded_sections(
+                        extract_email_body(full_msg),
+                        config.summary_exclude_sections,
+                    )
+                    if contains_no_work_log_placeholder(candidate_body):
+                        log(
+                            f'【安全拦截】UID {uid}（{subject}）为'
+                            '「没有实际工时填写」占位邮件，'
+                            '停止回退旧草稿，已拒绝自动发送。'
+                        )
+                        return None
                     log(
                         f'【安全拦截】UID {uid}（{subject}）正文未通过质量校验，'
                         '已拒绝自动发送。'
@@ -2377,6 +2522,15 @@ class MailService:
                 )
                 if extracted is not None:
                     return extracted
+                candidate_body = strip_excluded_sections(
+                    extract_email_body(full_msg),
+                    config.summary_exclude_sections,
+                )
+                if contains_no_work_log_placeholder(candidate_body):
+                    raise MailError(
+                        '最新一封为「没有实际工时填写」占位邮件，'
+                        '无可预览的工作总结内容。'
+                    )
 
             raise MailError(
                 '收件箱最近 60 封邮件中未找到符合条件的工作总结邮件。'

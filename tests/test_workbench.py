@@ -178,11 +178,18 @@ class TestWorkbenchPayloadAndTrigger(unittest.TestCase):
 
 class TestMailServiceWorkbenchSchedule(unittest.TestCase):
     def _service(self, tmp: str) -> MailService:
-        return MailService(
+        svc = MailService(
             _DummyDaemon(),
             config_path=Path(tmp) / 'mail.ini',
             state_path=Path(tmp) / 'mail_state.json',
         )
+        # 测试固定为 0 偏移，避免随机发送时间影响断言
+        for day in ('2026-11-29', '2026-11-30'):
+            svc.state.send_jitter[day] = {
+                'morning': 0,
+                'afternoon': 0,
+            }
+        return svc
 
     @staticmethod
     def _cfg(**kwargs) -> MailConfig:
@@ -210,6 +217,22 @@ class TestMailServiceWorkbenchSchedule(unittest.TestCase):
             self.assertIsNotNone(trigger_dt)
             assert trigger_dt is not None
             self.assertEqual(trigger_dt.strftime('%H:%M'), '18:28')
+
+    def test_trigger_time_follows_scan_jitter(self) -> None:
+        """首次扫描时间带当天随机偏移时，工作台触发时间同步顺延。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            svc = self._service(tmp)
+            cfg = self._cfg()
+            svc.state.send_jitter['2026-11-30'] = {
+                'morning': 0,
+                'afternoon': 180,
+            }
+            trigger_dt = svc.get_workbench_trigger_dt(
+                cfg, dt.datetime(2026, 11, 30, 10, 0)
+            )
+            self.assertIsNotNone(trigger_dt)
+            assert trigger_dt is not None
+            self.assertEqual(trigger_dt.strftime('%H:%M'), '18:31')
 
     def test_before_trigger_time_does_nothing(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

@@ -1032,9 +1032,26 @@ class MainWindow:
             if stock['next_workday_ready']
             else f'⚠️ 下个工作日（{_date_label(next_d)}）未编写'
         )
+        actual = self.daemon.mail.get_today_send_times()
+        try:
+            mh, mm = map(int, settings.morning_time.split(':'))
+            morning_dt = dt.datetime.combine(
+                dt.date.today(), dt.time(mh, mm)
+            ) + dt.timedelta(seconds=actual['morning_offset'])
+            morning_actual = morning_dt.strftime('%H:%M')
+        except Exception:
+            morning_actual = settings.morning_time
+        first_afternoon = actual.get('first_afternoon')
+        afternoon_actual = (
+            first_afternoon.strftime('%H:%M')
+            if first_afternoon is not None
+            else settings.afternoon_time
+        )
         self._sched_stock_lbl.configure(
             text=(
-                f'上午 {settings.morning_time} / 傍晚 {settings.afternoon_time}（自动跳过周末与节假日）｜ '
+                f'上午 {settings.morning_time} / 傍晚 {settings.afternoon_time}'
+                f'（今日实际 {morning_actual} / {afternoon_actual}，'
+                f'±5 分钟随机）｜ 自动跳过周末与节假日 ｜ '
                 f'未来工作日连续库存：{stock["consecutive_days"]} 天 ｜ {next_hint}'
             ),
             text_color=(
@@ -2135,10 +2152,10 @@ class MainWindow:
         )
 
     def _history_auto_ready(self, now: dt.datetime) -> bool:
-        """08:00 是早报发送时间，08:00–08:05 先等当日早报归档，避免刷新抢跑。"""
+        """08:00 是早报发送时间，预留 ±5 分钟随机偏移，08:07 后再兜底刷新。"""
         if now.hour < _HISTORY_AUTO_REFRESH_HOUR:
             return False
-        if now.hour > _HISTORY_AUTO_REFRESH_HOUR or now.minute >= 5:
+        if now.hour > _HISTORY_AUTO_REFRESH_HOUR or now.minute >= 7:
             return True
         m_rec, _ = self.daemon.history_store.get_by_date(
             now.date().isoformat()

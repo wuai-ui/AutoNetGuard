@@ -350,9 +350,10 @@ def compute_summary_scan_schedule(
     retry_minutes: int = DEFAULT_SUMMARY_RETRY_MINUTES,
     disable_dt: Optional[dt.datetime] = None,
     before_disable_minutes: int = DEFAULT_SUMMARY_BEFORE_DISABLE_MINUTES,
+    first_offset_seconds: int = 0,
 ) -> list[tuple[int, dt.datetime]]:
     """计算当日傍晚 3 次日报扫描时间点：
-    1) first_time_hhmm（默认 18:30）
+    1) first_time_hhmm（默认 18:30）+ 当日随机偏移（默认 0，±5 分钟内）
     2) 第 1 次后 retry_minutes（默认 18:40）
     3) 当晚断网前 before_disable_minutes（如 20:30 断网 → 20:20）；
        若当晚无断网或该时间早于第 2 次，兜底为第 2 次后 retry_minutes。
@@ -361,8 +362,11 @@ def compute_summary_scan_schedule(
     hour, minute = map(int, hhmm.split(':'))
     retry_gap = max(1, min(60, int(retry_minutes or 10)))
     before_gap = max(1, min(60, int(before_disable_minutes or 10)))
+    offset = max(-600, min(600, int(first_offset_seconds or 0)))
 
-    slot1 = dt.datetime(day.year, day.month, day.day, hour, minute)
+    slot1 = dt.datetime(
+        day.year, day.month, day.day, hour, minute
+    ) + dt.timedelta(seconds=offset)
     slot2 = slot1 + dt.timedelta(minutes=retry_gap)
 
     slot3: Optional[dt.datetime] = None
