@@ -85,6 +85,7 @@ MAX_PROCESSED_IDS = 80
 MAX_SENT_DATE_HISTORY = 180
 SEND_JITTER_MAX_SECONDS = 300  # 发送时间随机偏移上限：设定时间前后 5 分钟
 SEND_JITTER_MIN_GAP_SECONDS = 15  # 避免随机到几乎与设定时间完全一致
+NETWORK_READY_DELAY_MINUTES = 5  # 开网后至少等待 5 分钟才允许联网操作
 
 
 def _random_send_offset_seconds() -> int:
@@ -1224,6 +1225,14 @@ class MailService:
             )
             return False, '正文为「没有实际工时填写」占位提示，已硬拦截'
 
+        network_ok, network_reason = self.is_network_time(current_now)
+        if not network_ok:
+            log(
+                f'【联网时间限制】拒绝发送 {item.date} '
+                f'{item.slot_label()}: {network_reason}'
+            )
+            return False, f'不在联网时间内：{network_reason}'
+
         is_daily = item.slot in ('morning', 'afternoon')
         if is_daily:
             if item.date < current_now.date().isoformat():
@@ -1399,6 +1408,178 @@ class MailService:
             pass
         return None
 
+    def _get_today_enable_dt(
+        self, day: datetime.date
+    ) -> Optional[datetime.datetime]:
+        """今日计划开网时间（单次开网优先，其次每日开网）；无计划返回 None。"""
+        daemon = self.daemon
+        if not hasattr(daemon, 'config') or not hasattr(daemon, 'state'):
+            return None
+        try:
+            with daemon._lock:
+                cfg = daemon.config
+                if cfg.oneoff_enable_at:
+                    try:
+                        parsed = datetime.datetime.strptime(
+                            cfg.oneoff_enable_at.strip(),
+                            '%Y-%m-%d %H:%M',
+                        )
+                        if parsed.date() == day:
+                            return parsed
+                    except ValueError:
+                        pass
+                if cfg.daily_enable_enabled:
+                    hhmm = normalize_hhmm(cfg.enable_time, '07:30')
+                    h, m = map(int, hhmm.split(':'))
+                    return datetime.datetime(
+                        day.year, day.month, day.day, h, m
+                    )
+        except Exception:
+            pass
+        return None
+
+    def get_network_window(
+        self, day: Optional[datetime.date] = None
+    ) -> tuple[datetime.datetime, datetime.datetime]:
+        """返回当天允许联网操作的窗口 [开始, 结束]。
+
+        - 开始：开网时间 + NETWORK_READY_DELAY_MINUTES（默认 5 分钟）；
+          无开网计划时视为当天 00:00；
+        - 结束：断网时间（暂停断网/无断网计划时视为当天 23:59:59）。
+        """
+        target = day or datetime.date.today()
+        start = datetime.datetime.combine(target, datetime.time.min)
+        enable_dt = self._get_today_enable_dt(target)
+        if enable_dt is not None:
+            start = enable_dt + datetime.timedelta(
+                minutes=NETWORK_READY_DELAY_MINUTES
+            )
+        end = datetime.datetime.combine(target, datetime.time.max)
+        disable_dt = self._get_today_disable_dt(target)
+        if disable_dt is not None:
+            end = disable_dt
+        return start, end
+
+    def is_network_time(
+        self, now: Optional[datetime.datetime] = None
+    ) -> tuple[bool, str]:
+        """当前是否处于允许联网操作的窗口内。"""
+        current = now or datetime.datetime.now()
+        start, end = self.get_network_window(current.date())
+        if start > end:
+            return (
+                False,
+                '联网窗口配置异常：开网后 5 分钟'
+                f'（{start:%H:%M}）晚于断网时间（{end:%H:%M}）',
+            )
+        if current < start:
+            return (
+                False,
+                f'当前 {current:%H:%M} 未到可联网操作时间：'
+                f'开网后 {NETWORK_READY_DELAY_MINUTES} 分钟'
+                f'（{start:%H:%M}）起才允许联网',
+            )
+        if current > end:
+            return (
+                False,
+                f'当前 {current:%H:%M} 已过今日断网时间（{end:%H:%M}），'
+                '不允许联网操作',
+            )
+        return True, ''
+
+    def validate_online_schedule(
+        self,
+        *,
+        enable_enabled: bool,
+        enable_time: str,
+        disable_enabled: bool,
+        disable_time: str,
+        morning_time: str,
+        scan_time: str,
+        retry_minutes: int,
+        workbench_minutes: int,
+        before_disable_minutes: int,
+    ) -> str:
+        """校验邮件相关时间是否全部落在联网窗口内，返回错误文案（空为通过）。
+
+        校验同时考虑：
+        - 开网后 5 分钟才允许联网；
+        - 早报/晚报 ±5 分钟随机偏移；
+        - 工作台触发早于首次扫描 workbench_minutes 分钟；
+        - 第二次扫描窗口与第三次「断网前」扫描必须早于断网时间。
+        """
+        base_day = datetime.date(2000, 1, 1)
+
+        def at(hhmm: str, fallback: str) -> datetime.datetime:
+            hour, minute = map(
+                int,
+                normalize_hhmm(hhmm, fallback).split(':'),
+            )
+            return datetime.datetime(
+                base_day.year, base_day.month, base_day.day, hour, minute
+            )
+
+        ready = at(enable_time, '07:30') + datetime.timedelta(
+            minutes=NETWORK_READY_DELAY_MINUTES
+        )
+        disable = at(disable_time, '19:30')
+        jitter = datetime.timedelta(minutes=5)
+        morning = at(morning_time, '08:00')
+        scan = at(scan_time, '18:30')
+        retry = datetime.timedelta(
+            minutes=max(1, min(60, int(retry_minutes or 10)))
+        )
+        workbench_lead = datetime.timedelta(
+            minutes=max(0, min(60, int(workbench_minutes or 0)))
+        )
+        before = datetime.timedelta(
+            minutes=max(1, min(60, int(before_disable_minutes or 10)))
+        )
+
+        if enable_enabled:
+            earliest_morning = ready + jitter
+            if morning < earliest_morning:
+                return (
+                    f'早报设定时间 {morning_time} 早于允许时间：'
+                    f'开网后 {NETWORK_READY_DELAY_MINUTES} 分钟且预留 '
+                    f'±5 分钟随机偏移，最早只能设为 '
+                    f'{earliest_morning:%H:%M}。'
+                )
+            earliest_scan = ready + jitter + workbench_lead
+            if scan < earliest_scan:
+                return (
+                    f'晚报扫描设定时间 {scan_time} 早于允许时间：'
+                    f'工作台需在开网后 {NETWORK_READY_DELAY_MINUTES} 分钟、'
+                    f'预留下随机偏移与 {int(workbench_lead.total_seconds() // 60)} '
+                    f'分钟触发提前量，最早只能设为 {earliest_scan:%H:%M}。'
+                )
+
+        if disable_enabled:
+            if morning + jitter >= disable:
+                return (
+                    f'早报设定时间 {morning_time} 晚于允许时间：'
+                    f'叠加 ±5 分钟随机偏移后必须早于断网时间 '
+                    f'{disable_time}。'
+                )
+            second_scan = scan + jitter + retry
+            if second_scan + datetime.timedelta(
+                minutes=SUMMARY_SCAN_WINDOW_MINUTES
+            ) > disable:
+                return (
+                    f'晚报扫描设定时间 {scan_time} 晚于允许时间：'
+                    f'第二次扫描窗口（约 {second_scan:%H:%M} 起 '
+                    f'{SUMMARY_SCAN_WINDOW_MINUTES} 分钟）可能超过断网时间 '
+                    f'{disable_time}。'
+                )
+            third_scan = disable - before
+            if third_scan <= second_scan:
+                return (
+                    f'断网前 {int(before.total_seconds() // 60)} 分钟的'
+                    f'第三次扫描（{third_scan:%H:%M}）必须晚于第二次扫描'
+                    f'（{second_scan:%H:%M}），请提前晚报扫描时间或调整断网时间。'
+                )
+        return ''
+
     # ---------------- 每日发送时间随机偏移（±5 分钟，按日固定） ----------------
     def _daily_jitter(self, date_str: str, slot: str) -> int:
         """返回某天早报/晚报的随机发送偏移（秒），首次访问时生成并持久化。"""
@@ -1461,20 +1642,57 @@ class MailService:
                 effective = max(day_start, min(effective, day_end))
         return effective
 
+    def _window_adjusted_send_moment(
+        self, item: ScheduledMail
+    ) -> tuple[Optional[datetime.datetime], str]:
+        """把早报/晚报实际发送时刻限制在当天联网窗口内。
+
+        返回 (实际时刻, 错误说明)；若超出断网时间则返回 (None, 原因)。
+        早于开网+5 分钟时顺延到窗口开始，保证联网后才发送。
+        """
+        effective = self._effective_send_moment(item)
+        if effective is None:
+            return None, ''
+        if item.slot in ('morning', 'afternoon'):
+            day = parse_iso_date(item.date)
+            if day is not None:
+                start, end = self.get_network_window(day)
+                if effective > end:
+                    return None, (
+                        f'实际发送时间 {effective:%H:%M} 超出今日联网窗口'
+                        f'（{end:%H:%M} 断网）'
+                    )
+                effective = max(effective, start)
+        return effective, ''
+
     def _summary_scan_schedule(
         self, config: MailConfig, day: datetime.date
     ) -> list[tuple[int, datetime.datetime]]:
-        """晚间 3 次扫描计划：首次扫描时间叠加当天固定随机偏移（±5 分钟）。"""
-        return compute_summary_scan_schedule(
+        """晚间 3 次扫描计划：首次扫描叠加当天随机偏移，并限制在联网窗口内。"""
+        retry = max(1, min(60, int(config.summary_retry_minutes or 10)))
+        slots = compute_summary_scan_schedule(
             day,
             first_time_hhmm=config.summary_scan_time,
-            retry_minutes=config.summary_retry_minutes,
+            retry_minutes=retry,
             disable_dt=self._get_today_disable_dt(day),
             before_disable_minutes=config.summary_before_disable_minutes,
             first_offset_seconds=self._daily_jitter(
                 day.isoformat(), 'afternoon'
             ),
         )
+        net_start, _ = self.get_network_window(day)
+        lead = (
+            max(0, min(60, int(config.workbench_trigger_minutes or 0)))
+            if config.workbench_enabled
+            else 0
+        )
+        first_floor = net_start + datetime.timedelta(minutes=lead)
+        slot1 = max(slots[0][1], first_floor)
+        slot2 = slot1 + datetime.timedelta(minutes=retry)
+        slot3 = slots[2][1]
+        if slot3 <= slot2:
+            slot3 = slot2 + datetime.timedelta(minutes=retry)
+        return [(1, slot1), (2, slot2), (3, slot3)]
 
     def get_today_send_times(self) -> dict:
         """返回今日早报/晚报实际发送时间（设定时间 + 当天固定随机偏移）。"""
@@ -1843,6 +2061,9 @@ class MailService:
             return
         if not self.daemon.adapter_up:
             return
+        network_ok, _ = self.is_network_time(now)
+        if not network_ok:
+            return
 
         if config.smtp_enabled:
             if time.monotonic() >= self._next_flush:
@@ -1926,16 +2147,30 @@ class MailService:
         )
         due = []
         for item in candidates:
-            effective = self._effective_send_moment(item)
-            if effective is not None and effective <= current_now:
+            effective, reason = self._window_adjusted_send_moment(item)
+            if effective is None:
+                if reason:
+                    store.mark_missed(item.id, reason)
+                    log(
+                        f'【联网时间限制】{item.date} '
+                        f'{item.slot_label()}: {reason}，已标记错过'
+                    )
+                continue
+            if effective <= current_now:
                 due.append(item)
         if not due:
             return
 
         failed = False
         for item in due[:10]:
-            effective_moment = self._effective_send_moment(item)
+            effective_moment, reason = self._window_adjusted_send_moment(item)
             if effective_moment is None:
+                if reason:
+                    store.mark_missed(item.id, reason)
+                    log(
+                        f'【联网时间限制】{item.date} '
+                        f'{item.slot_label()}: {reason}，已标记错过'
+                    )
                 continue
             if current_now - effective_moment > datetime.timedelta(
                 hours=GRACE_HOURS
@@ -2192,6 +2427,7 @@ class MailService:
             return 0
 
         schedule = self._summary_scan_schedule(config, today)
+        _, net_end = self.get_network_window(today)
 
         with self._lock:
             done_slots = set(self.state.summary_scan_slots_done)
@@ -2199,6 +2435,17 @@ class MailService:
         sent_count = 0
         for slot_no, target_dt in schedule:
             if slot_no in done_slots:
+                continue
+            if target_dt > net_end:
+                with self._lock:
+                    if slot_no not in self.state.summary_scan_slots_done:
+                        self.state.summary_scan_slots_done.append(slot_no)
+                        self.state.summary_scan_slots_done.sort()
+                    self.state.summary_scan_results[str(slot_no)] = (
+                        f'超出今日联网窗口（{net_end:%H:%M} 断网），已跳过'
+                    )
+                    save_mail_state(self.state, self.state_path)
+                done_slots.add(slot_no)
                 continue
             if current_now < target_dt:
                 continue

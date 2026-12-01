@@ -53,7 +53,7 @@ class _DummyDaemon:
             daily_disable_enabled=True,
             disable_time='20:30',
             daily_enable_enabled=True,
-            enable_time='08:00',
+            enable_time='07:30',
         )
         self.state = RuntimeState()
         self.notifications: list[tuple[str, str]] = []
@@ -994,6 +994,192 @@ class TestWorkSummaryAndSafetyLocks(unittest.TestCase):
             self.assertEqual(
                 info['first_afternoon'].strftime('%H:%M'), '18:28'
             )
+
+    def test_network_window_and_time_guard(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg_path = root / 'mail.ini'
+            state_path = root / 'mail_state.json'
+            cfg = MailConfig(
+                smtp_enabled=True,
+                smtp_username='me@example.com',
+                mail_to='team@example.com',
+            )
+            save_mail_config(cfg, cfg_path)
+            svc = MailService(
+                _DummyDaemon(),
+                cfg_path,
+                state_path,
+                ScheduleStore(root / 'scheduled_mails.json'),
+            )
+            start, end = svc.get_network_window(dt.date(2026, 12, 2))
+            self.assertEqual(start.strftime('%H:%M'), '07:35')
+            self.assertEqual(end.strftime('%H:%M'), '20:30')
+            self.assertFalse(
+                svc.is_network_time(dt.datetime(2026, 12, 2, 7, 34))[0]
+            )
+            self.assertTrue(
+                svc.is_network_time(dt.datetime(2026, 12, 2, 7, 35))[0]
+            )
+            self.assertTrue(
+                svc.is_network_time(dt.datetime(2026, 12, 2, 20, 30))[0]
+            )
+            self.assertFalse(
+                svc.is_network_time(dt.datetime(2026, 12, 2, 20, 31))[0]
+            )
+
+    def test_validate_online_schedule(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            svc = MailService(
+                _DummyDaemon(),
+                Path(tmp) / 'mail.ini',
+                Path(tmp) / 'mail_state.json',
+                ScheduleStore(Path(tmp) / 'scheduled_mails.json'),
+            )
+            base = dict(
+                enable_enabled=True,
+                enable_time='07:30',
+                disable_enabled=True,
+                disable_time='19:30',
+                morning_time='08:00',
+                scan_time='18:30',
+                retry_minutes=10,
+                workbench_minutes=2,
+                before_disable_minutes=10,
+            )
+            self.assertEqual(svc.validate_online_schedule(**base), '')
+            self.assertIn(
+                '早报',
+                svc.validate_online_schedule(
+                    **dict(base, morning_time='07:30')
+                ),
+            )
+            self.assertIn(
+                '晚报扫描',
+                svc.validate_online_schedule(
+                    **dict(base, scan_time='07:30')
+                ),
+            )
+            self.assertIn(
+                '第二次扫描',
+                svc.validate_online_schedule(
+                    **dict(base, disable_time='18:35')
+                ),
+            )
+
+    def test_send_gate_blocks_outside_network_window(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg_path = root / 'mail.ini'
+            state_path = root / 'mail_state.json'
+            cfg = MailConfig(
+                smtp_enabled=True,
+                smtp_username='me@example.com',
+                mail_to='team@example.com',
+            )
+            save_mail_config(cfg, cfg_path)
+            svc = MailService(
+                _DummyDaemon(),
+                cfg_path,
+                state_path,
+                ScheduleStore(root / 'scheduled_mails.json'),
+            )
+            item = ScheduledMail(
+                id='2026-12-02|morning',
+                date='2026-12-02',
+                slot='morning',
+                scheduled_at='2026-12-02 08:00',
+                to='team@example.com',
+                subject='工作计划[2026-12-02]',
+                body='项目名称：示例项目\n一、主题：\n    1、今日计划',
+                status='pending',
+            )
+            with patch('netguard.mail.send_mail') as mocked:
+                ok, reason = svc.send_scheduled_item_strict(
+                    cfg, item, now=dt.datetime(2026, 12, 2, 7, 30)
+                )
+                self.assertFalse(ok)
+                self.assertIn('不在联网时间', reason)
+                mocked.assert_not_called()
+                self.assertNotIn(
+                    '2026-12-02', svc.state.morning_sent_dates
+                )
+
+    def test_scan_schedule_clamped_after_network_ready(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg_path = root / 'mail.ini'
+            state_path = root / 'mail_state.json'
+            cfg = MailConfig(
+                smtp_enabled=True,
+                smtp_username='me@example.com',
+                mail_to='team@example.com',
+                summary_enabled=True,
+                summary_scan_time='07:40',
+                workbench_enabled=True,
+                workbench_trigger_minutes=2,
+            )
+            save_mail_config(cfg, cfg_path)
+            svc = MailService(
+                _DummyDaemon(),
+                cfg_path,
+                state_path,
+                ScheduleStore(root / 'scheduled_mails.json'),
+            )
+            svc.state.send_jitter['2026-12-02'] = {
+                'morning': 0,
+                'afternoon': -300,
+            }
+            slots = svc._summary_scan_schedule(
+                cfg, dt.date(2026, 12, 2)
+            )
+            # 07:40 - 5 分钟随机偏移 = 07:35；开网 07:30 + 5 分钟 = 07:35，
+            # 再预留 2 分钟工作台触发 → 首次扫描最早 07:37
+            self.assertEqual(slots[0][1].strftime('%H:%M'), '07:37')
+
+    def test_process_scheduled_marks_missed_after_disable(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg_path = root / 'mail.ini'
+            state_path = root / 'mail_state.json'
+            cfg = MailConfig(
+                smtp_enabled=True,
+                smtp_username='me@example.com',
+                mail_to='team@example.com',
+            )
+            save_mail_config(cfg, cfg_path)
+            store = ScheduleStore(root / 'scheduled_mails.json')
+            svc = MailService(
+                _DummyDaemon(), cfg_path, state_path, store
+            )
+            svc.state.send_jitter['2026-12-02'] = {
+                'morning': 300,
+                'afternoon': 0,
+            }
+            item = ScheduledMail(
+                id='2026-12-02|morning',
+                date='2026-12-02',
+                slot='morning',
+                scheduled_at='2026-12-02 20:29',
+                to='team@example.com',
+                subject='工作计划[2026-12-02]',
+                body='项目名称：示例项目\n一、主题：\n    1、今日计划',
+                status='pending',
+            )
+            store.upsert(item)
+            with patch.object(
+                svc,
+                'send_scheduled_item_strict',
+                return_value=(True, 'ok'),
+            ) as mocked:
+                svc._process_scheduled(
+                    cfg, now=dt.datetime(2026, 12, 2, 20, 25)
+                )
+                mocked.assert_not_called()
+            missed = store.get(item.id)
+            self.assertIsNotNone(missed)
+            assert missed is not None
+            self.assertEqual(missed.status, 'missed')
 
     def test_history_range_filter_and_export(self) -> None:
         """测试历史日报按近一周/近一月/近一年/全部筛选以及导出 .md/.txt。"""

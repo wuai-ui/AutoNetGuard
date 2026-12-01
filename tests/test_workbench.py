@@ -33,7 +33,7 @@ class _DummyDaemon:
             daily_disable_enabled=True,
             disable_time='20:30',
             daily_enable_enabled=True,
-            enable_time='08:00',
+            enable_time='07:30',
         )
         self.state = RuntimeState()
 

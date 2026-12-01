@@ -368,6 +368,25 @@ class MainWindow:
 
         threading.Thread(target=worker, daemon=True).start()
 
+    def _ensure_network_allowed(self, action: str) -> bool:
+        """联网操作前置检查：网卡必须已连接，且处于「开网+5 分钟 ~ 断网」窗口。"""
+        if not self.daemon.adapter_up:
+            messagebox.showwarning(
+                '网络未连接',
+                f'当前网卡未连接，无法{action}。\n请先开启网卡后再试。',
+                parent=self.root,
+            )
+            return False
+        ok, reason = self.daemon.mail.is_network_time()
+        if not ok:
+            messagebox.showwarning(
+                '不在联网时间内',
+                f'{reason}\n\n当前不允许{action}。',
+                parent=self.root,
+            )
+            return False
+        return True
+
     # ================= 1. 总览工作台 =================
     def _build_dashboard_page(self) -> None:
         page = ctk.CTkScrollableFrame(
@@ -1366,6 +1385,8 @@ class MainWindow:
         meta = self._selected_slot_meta
         if meta is None:
             return
+        if not self._ensure_network_allowed('立即发送定时邮件'):
+            return
         if self.daemon.mail.is_daily_slot_sent(meta['date'], meta['slot']):
             messagebox.showwarning(
                 '已拦截',
@@ -1713,6 +1734,8 @@ class MainWindow:
         self._sum_wb_status.configure(text=text, text_color=color)
 
     def _preview_latest_summary(self) -> None:
+        if not self._ensure_network_allowed('只读预览收件箱草稿'):
+            return
         cfg = self.daemon.mail.snapshot_config()
         self._sum_op_status.configure(
             text='正在只读连接收件箱，请稍候…', text_color=C_PRIMARY
@@ -1748,6 +1771,8 @@ class MainWindow:
         )
 
     def _manual_workbench_trigger(self) -> None:
+        if not self._ensure_network_allowed('触发工作台日志'):
+            return
         if not messagebox.askyesno(
             '触发工作台日志邮件',
             '将登录公司工作台并触发一次「筛选」，把今日工作日志发送到本人邮箱，'
@@ -1778,6 +1803,9 @@ class MainWindow:
         self._run_async(self.daemon.mail.trigger_workbench_now, done)
 
     def _manual_pull_summary(self, send_now: bool) -> None:
+        action = '扫描并发送今日日报' if send_now else '拉取今日草稿'
+        if not self._ensure_network_allowed(action):
+            return
         if send_now:
             if not messagebox.askyesno(
                 '确认立即发送今日日报',
@@ -2493,6 +2521,8 @@ class MainWindow:
         )
 
     def _sync_sent_history(self) -> None:
+        if not self._ensure_network_allowed('同步邮箱历史'):
+            return
         self._hist_sync_btn.configure(state='disabled')
         self._hist_sync_status.configure(
             text='正在只读同步邮箱「已发送」中的早报/晚报，请稍候…',
@@ -3395,9 +3425,30 @@ class MainWindow:
             not is_valid_hhmm(self._s_dis_time_var.get())
             or not is_valid_hhmm(self._s_en_time_var.get())
             or not is_valid_hhmm(self._s_morning_var.get())
+            or not is_valid_hhmm(self._r_scan_time.get())
         ):
             messagebox.showerror(
                 '格式错误', '时间格式必须为 HH:MM（如 08:00、20:30）。', parent=self.root
+            )
+            return
+        online_error = self.daemon.mail.validate_online_schedule(
+            enable_enabled=bool(self._s_en_en_var.get()),
+            enable_time=self._s_en_time_var.get(),
+            disable_enabled=bool(self._s_dis_en_var.get()),
+            disable_time=self._s_dis_time_var.get(),
+            morning_time=self._s_morning_var.get(),
+            scan_time=self._r_scan_time.get(),
+            retry_minutes=_int_or(self._r_retry_min.get(), 10),
+            workbench_minutes=(
+                _int_or(self._r_wb_min.get(), 2)
+                if self._r_wb_en.get()
+                else 0
+            ),
+            before_disable_minutes=_int_or(self._r_before_dis.get(), 10),
+        )
+        if online_error:
+            messagebox.showerror(
+                '联网时间冲突', online_error, parent=self.root
             )
             return
         self.daemon.apply_settings(
@@ -3486,6 +3537,31 @@ class MainWindow:
                 '时间格式错误', '扫描时间与提醒时间必须为 HH:MM 格式。', parent=self.root
             )
             return
+        with self.daemon._lock:
+            net_cfg = replace(self.daemon.config)
+        schedule_settings = (
+            self.daemon.schedule_store.snapshot_settings()
+        )
+        online_error = self.daemon.mail.validate_online_schedule(
+            enable_enabled=net_cfg.daily_enable_enabled,
+            enable_time=net_cfg.enable_time,
+            disable_enabled=net_cfg.daily_disable_enabled,
+            disable_time=net_cfg.disable_time,
+            morning_time=schedule_settings.morning_time,
+            scan_time=self._r_scan_time.get(),
+            retry_minutes=_int_or(self._r_retry_min.get(), 10),
+            workbench_minutes=(
+                _int_or(self._r_wb_min.get(), 2)
+                if self._r_wb_en.get()
+                else 0
+            ),
+            before_disable_minutes=_int_or(self._r_before_dis.get(), 10),
+        )
+        if online_error:
+            messagebox.showerror(
+                '联网时间冲突', online_error, parent=self.root
+            )
+            return
         cfg = self._collect_mail_config()
         pwd_raw = self._m_pwd.get().strip()
         wb_pwd_raw = self._r_wb_pwd.get().strip()
@@ -3515,6 +3591,8 @@ class MainWindow:
         messagebox.showinfo('已保存', '邮箱与扫描规则设置已立即生效。', parent=self.root)
 
     def _test_workbench_trigger(self) -> None:
+        if not self._ensure_network_allowed('测试触发工作台日志'):
+            return
         if not messagebox.askyesno(
             '测试工作台日志触发',
             '将登录公司工作台并触发一次「筛选」，把今日工作日志发送到本人邮箱。\n'
@@ -3552,6 +3630,8 @@ class MainWindow:
         self._run_async(self.daemon.mail.trigger_workbench_now, done)
 
     def _test_smtp_safe(self) -> None:
+        if not self._ensure_network_allowed('发送测试邮件'):
+            return
         cfg = replace(self._collect_mail_config(), smtp_enabled=True)
         pwd = self._m_pwd.get().strip() or None
         self._m_test_status.set('正在向本人邮箱发送测试邮件…')
@@ -3563,6 +3643,8 @@ class MainWindow:
         )
 
     def _test_imap_safe(self) -> None:
+        if not self._ensure_network_allowed('测试收件箱连接'):
+            return
         cfg = replace(self._collect_mail_config(), summary_enabled=True)
         pwd = self._m_pwd.get().strip() or None
         self._m_test_status.set('正在测试 IMAP 收件箱连接…')
