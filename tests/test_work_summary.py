@@ -34,6 +34,7 @@ from netguard.scheduled_mail import ScheduledMail, ScheduleStore
 from netguard.work_summary import (
     ExtractedSummary,
     compute_summary_scan_schedule,
+    contains_no_work_log_placeholder,
     extract_summary_from_message,
     html_to_text,
     parse_summary_date_strict,
@@ -686,6 +687,86 @@ class TestWorkSummaryAndSafetyLocks(unittest.TestCase):
             reloaded = ReportHistoryStore(path)
             _, a_reloaded = reloaded.get_by_date('2026-11-27')
             self.assertIsNotNone(a_reloaded)
+
+    def test_no_work_log_placeholder_is_hard_blocked(self) -> None:
+        """只精确拦截固定占位文案，忽略空白差异，不误伤正常日报。"""
+        for body in (
+            '2026-12-01 没有实际工时填写',
+            '没有实际工时填写',
+            '2026-12-01　没有 实际 工时 填写',
+            '2026-12-01\n没有实际工时填写',
+            '2026-12-01\t没有　实际工时填写',
+        ):
+            self.assertTrue(contains_no_work_log_placeholder(body), body)
+            ok, reason = validate_summary_body(body)
+            self.assertFalse(ok, body)
+            self.assertIn('占位提示', reason)
+
+        # 正常日报中的常见表述不能被误判为占位
+        for body in (
+            '当前未完成，没有什么问题，明天继续',
+            (
+                '项目名称：示例项目\n'
+                '一、主题：\n'
+                '    1、当前未完成，没有什么问题'
+            ),
+            '无实际工时记录',
+            '未填写实际工时',
+            '今日无工时',
+        ):
+            self.assertFalse(
+                contains_no_work_log_placeholder(body), body
+            )
+        ok, _ = validate_summary_body(
+            '项目名称：示例项目\n'
+            '一、主题：\n'
+            '    1、当前未完成，没有什么问题'
+        )
+        self.assertTrue(ok)
+
+        msg = EmailMessage()
+        msg['Subject'] = '[draft]工作总结[2026-12-01]'
+        msg['From'] = 'robot@example.com'
+        msg['Date'] = 'Tue, 1 Dec 2026 08:27:00 +0800'
+        msg.set_content('2026-12-01 没有实际工时填写')
+        self.assertIsNone(extract_summary_from_message(msg))
+
+    def test_send_gate_blocks_no_work_log_placeholder(self) -> None:
+        """发送唯一出口再次硬拦截占位正文，确保任何路径都发不出去。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg_path = root / 'mail.ini'
+            state_path = root / 'mail_state.json'
+            sched_path = root / 'scheduled_mails.json'
+            cfg = MailConfig(
+                smtp_enabled=True,
+                smtp_username='me@example.com',
+                mail_to='team@example.com',
+                summary_enabled=True,
+            )
+            save_mail_config(cfg, cfg_path)
+            store = ScheduleStore(sched_path)
+            svc = MailService(_DummyDaemon(), cfg_path, state_path, store)
+            item = ScheduledMail(
+                id='2026-12-01|afternoon',
+                date='2026-12-01',
+                slot='afternoon',
+                scheduled_at='2026-12-01 18:30',
+                to='team@example.com',
+                subject='工作总结[2026-12-01]',
+                body='2026-12-01 没有实际工时填写',
+                status='pending',
+            )
+            with patch('netguard.mail.send_mail') as mocked:
+                ok, reason = svc.send_scheduled_item_strict(
+                    cfg, item, now=dt.datetime(2026, 12, 1, 18, 30)
+                )
+                self.assertFalse(ok)
+                self.assertIn('硬拦截', reason)
+                mocked.assert_not_called()
+            self.assertNotIn(
+                '2026-12-01', svc.state.afternoon_sent_dates
+            )
 
     def test_history_range_filter_and_export(self) -> None:
         """测试历史日报按近一周/近一月/近一年/全部筛选以及导出 .md/.txt。"""

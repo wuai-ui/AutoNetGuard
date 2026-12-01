@@ -61,6 +61,7 @@ from .work_summary import (
     SUMMARY_SCAN_WINDOW_MINUTES,
     ExtractedSummary,
     compute_summary_scan_schedule,
+    contains_no_work_log_placeholder,
     extract_summary_from_message,
     matches_summary_mail,
     parse_summary_date_strict,
@@ -1157,6 +1158,20 @@ class MailService:
             if store is not None:
                 store.delete(item.id)
             return False, '邮件内容为空，已拒绝发送'
+
+        # 写死硬拦截：工作台机器人在未填写工时时会发送
+        # 「YYYY-MM-DD 没有实际工时填写」占位邮件，严禁转发给领导。
+        if contains_no_work_log_placeholder(item.body):
+            if store is not None:
+                store.mark_missed(
+                    item.id,
+                    '正文为「没有实际工时填写」占位提示，已硬拦截',
+                )
+            log(
+                '【安全拦截】正文为「没有实际工时填写」占位提示，'
+                '已写死拒绝发送。'
+            )
+            return False, '正文为「没有实际工时填写」占位提示，已硬拦截'
 
         is_daily = item.slot in ('morning', 'afternoon')
         if is_daily:

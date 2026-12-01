@@ -41,6 +41,10 @@ _TAG_RE = re.compile(r'<[^>]+>')
 _HTML_LEAK_RE = re.compile(
     r'(?i)(?:</?(?:html|body|div|br|table|tr|td|span|p)\b|&nbsp;)'
 )
+# 工作台日志机器人在「未填写实际工时」时仍会发送占位邮件。
+# 该邮件正文固定为「没有实际工时填写」，这里只做精确文案匹配（忽略所有空白）。
+# 不使用「未完成 / 没有什么 / 无工时」等宽泛规则，避免误伤正常日报内容。
+_NO_WORK_LOG_PHRASE = '没有实际工时填写'
 
 
 @dataclass(frozen=True)
@@ -182,6 +186,22 @@ def strip_excluded_sections(
     return '\n'.join(result)
 
 
+def contains_no_work_log_placeholder(body: str) -> bool:
+    """仅精确匹配工作台固定占位文案「没有实际工时填写」（忽略空白/换行）。
+
+    占位邮件正文固定为 `YYYY-MM-DD 没有实际工时填写`，但空格、全角空格、
+    换行位置可能变化，因此先去掉全部空白再做固定字符串包含判断。
+    正常日报里的「未完成」「没有什么问题」等表述不会命中。
+    """
+    compact = (
+        (body or '')
+        .replace('　', '')
+        .replace('\xa0', '')
+    )
+    compact = re.sub(r'\s+', '', compact)
+    return _NO_WORK_LOG_PHRASE in compact
+
+
 def validate_summary_body(
     body: str,
     excluded: str | Iterable[str] = DEFAULT_SUMMARY_EXCLUDE,
@@ -189,6 +209,8 @@ def validate_summary_body(
     """内容质量硬校验：防止发出空邮件、残留 HTML 或残缺垃圾内容。"""
     cleaned = (body or '').strip()
     compact = re.sub(r'\s+', '', cleaned)
+    if contains_no_work_log_placeholder(cleaned):
+        return False, '正文为「没有实际工时填写」占位提示，严禁发送'
     if len(compact) < 10:
         return False, '提取后的工作总结正文过短或为空'
     if _HTML_LEAK_RE.search(cleaned):
