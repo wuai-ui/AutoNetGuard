@@ -1,7 +1,7 @@
 # AutoNetGuard 交接文档（运维与二次开发）
 
-> 版本：`v2.2.7`  
-> 最后更新：2026-12-01  
+> 版本：`v2.2.8`  
+> 最后更新：2026-12-02  
 > 适用对象：接手本机部署、日常运维或继续开发的人  
 > 详细历史与逐条复盘见 [PROJECT_STATUS.md](PROJECT_STATUS.md)；踩坑清单见 [PITFALLS.md](PITFALLS.md)；安全说明见 [SECURITY.md](SECURITY.md)。
 

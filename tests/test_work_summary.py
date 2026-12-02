@@ -1594,7 +1594,7 @@ class TestSendJitterRandom(unittest.TestCase):
             value = _random_send_offset_seconds()
             self.assertGreaterEqual(value, -300)
             self.assertLessEqual(value, 300)
-            self.assertGreaterEqual(abs(value), 15)
+            self.assertGreaterEqual(abs(value), 60)
 
 
 if __name__ == '__main__':

@@ -84,16 +84,16 @@ MAX_ATTEMPTS = 20
 MAX_PROCESSED_IDS = 80
 MAX_SENT_DATE_HISTORY = 180
 SEND_JITTER_MAX_SECONDS = 300  # 发送时间随机偏移上限：设定时间前后 5 分钟
-SEND_JITTER_MIN_GAP_SECONDS = 15  # 避免随机到几乎与设定时间完全一致
+SEND_JITTER_MIN_GAP_SECONDS = 60  # 至少偏移 1 分钟，确保邮件显示的分钟确实变化
 NETWORK_READY_DELAY_MINUTES = 5  # 开网后至少等待 5 分钟才允许联网操作
 WORKBENCH_MAX_AUTH_FAILURES = 3  # 工作台连续认证失败上限（防止账号被锁定）
 
 
 def _random_send_offset_seconds() -> int:
-    """生成 [-300, -15] 或 [15, 300] 秒的随机发送偏移。
+    """生成 [-300, -60] 或 [60, 300] 秒的随机发送偏移。
 
-    不使用循环拒绝采样，避免任何情况下无法退出；同时避开 ±15 秒，
-    防止随机结果与设定时间几乎完全一致。
+    不使用循环拒绝采样，避免任何情况下无法退出；最小偏移 60 秒，
+    确保邮件客户端按分钟显示时不再与设定时间完全相同。
     """
     return random.choice(
         (
