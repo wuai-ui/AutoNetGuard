@@ -184,5 +184,6 @@ python -m PyInstaller --noconfirm --clean --onefile --windowed `
 - 运行过程中在程序同目录自动生成的 `mail.ini`、`mail_state.json`、`state.json`、`scheduled_mails.json`、`report_history.json`、`guard.log` 均已加入 `.gitignore`，不会进入版本控制；
 - `mail.ini` 中的邮箱授权码、工作台密码、远程控制 token 使用 **Windows DPAPI** 加密；
 - `scheduled_mails.json` 与 `report_history.json` 自 v2.2.7 起使用 **DPAPI 整文件加密**，与当前 Windows 用户绑定，换机/换用户无法直接读取；回滚或排查可用 `tools/decrypt_local_data.py` 临时解密；
+- 加载损坏或解密失败时，程序会自动备份为 `.corrupt.<时间戳>.bak` 并**禁止用空数据覆盖原文件**，避免误操作导致历史丢失；
 - 运行目录 ACL 已收紧到 Administrators/SYSTEM，普通本地账号无法读取或修改；
 - 日志自动只保留最近 30 天并每行带时间戳，发送日志不记录完整收件人列表。
