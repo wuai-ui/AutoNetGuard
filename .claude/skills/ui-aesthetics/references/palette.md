@@ -1,6 +1,6 @@
 # 调色板与排版 token
 
-## 1. 色板（安静桌面风）
+## 1. 色板（安静桌面风，已按 WCAG 调过对比度）
 
 | Token | 值 | 用途 |
 | --- | --- | --- |
@@ -14,20 +14,46 @@
 | `C_BORDER` | `#E6E8EE` | 1px 细边框 |
 | `C_TEXT` | `#1C2430` | 主文字 |
 | `C_TEXT_SECONDARY` | `#4E5A6B` | 正文/说明 |
-| `C_MUTED` | `#7C8798` | 辅助文字 |
-| `C_PRIMARY` | `#3E63DD` | 强调色（低饱和靛蓝） |
-| `C_PRIMARY_HOVER` | `#3354C4` | 强调色悬停 |
-| `C_PRIMARY_SOFT` | `#EEF2FF` | 强调浅底 |
-| `C_SUCCESS` | `#2F855A` | 成功文字 |
+| `C_MUTED` | `#667085` | 辅助文字（白底 4.97:1） |
+| `C_PRIMARY` | `#3155C6` | 强调色（深靛蓝，白字 6.47:1） |
+| `C_PRIMARY_HOVER` | `#2747AD` | 强调色悬停 |
+| `C_PRIMARY_SOFT` | `#E8EDFF` | 强调浅底（chips） |
+| `C_PRIMARY_SELECTED` | `#D9E2FF` | chips 悬停/选中 |
+| `C_SUCCESS` | `#276749` | 成功实心/状态 |
+| `C_SUCCESS_TEXT` | `#1F6F4A` | 成功文字（浅底 5.52:1） |
 | `C_SUCCESS_BG` | `#EAF6EF` | 成功浅底 |
-| `C_WARN` | `#B7791F` | 警告文字 |
-| `C_WARN_BG` | `#FDF6E7` | 警告浅底 |
-| `C_DANGER` | `#C53030` | 危险文字 |
-| `C_DANGER_BG` | `#FDECEC` | 危险浅底 |
-| `C_NEUTRAL_BTN` | `#EEF0F3` | 中性按钮底 |
-| `C_NEUTRAL_HOVER` | `#E3E7EC` | 中性按钮悬停 |
+| `C_WARN` | `#A15C12` | 警告实心/状态 |
+| `C_WARN_TEXT` | `#8A5610` | 警告文字（浅底 5.47:1） |
+| `C_WARN_BG` | `#FBF1DC` | 警告浅底 |
+| `C_DANGER` | `#B42318` | 危险实心/状态 |
+| `C_DANGER_TEXT` | `#B42318` | 危险文字（浅底 5.55:1） |
+| `C_DANGER_BG` | `#FCE7E7` | 危险浅底 |
+| `C_NEUTRAL_BTN` | `#E9EDF3` | 工具型中性按钮 |
+| `C_NEUTRAL_HOVER` | `#DDE3EB` | 中性按钮悬停 |
+| `C_SECONDARY_BG` | `#FFFFFF` | 次按钮白底 |
+| `C_SECONDARY_HOVER` | `#F3F5F9` | 次按钮悬停 |
+| `C_SECONDARY_BORDER` | `#D5DBE5` | 次按钮边框 |
+| `C_PRIMARY_BORDER` | `#C9D4F5` | 主色描边 |
+| `C_SUCCESS_BORDER` | `#C6DED1` | 成功描边 |
+| `C_WARN_BORDER` | `#E6D2A5` | 警告描边 |
+| `C_DANGER_BORDER` | `#EFC7C7` | 危险描边 |
 
-## 2. 文字层级
+## 2. 按钮体系（优先级从高到低）
+
+| 类型 | 用途 | 样式 |
+| --- | --- | --- |
+| **Primary** | 页面唯一主操作（保存/发送） | 深靛蓝实心 + 白字 |
+| **Secondary** | 次要操作（取消/推迟/复制/刷新） | 白底 + `C_SECONDARY_BORDER` 描边 + `C_TEXT` |
+| **Primary outline** | 次级蓝色动作（预览/导出/单次设定） | 白底 + 蓝色描边 + `C_PRIMARY` 字 |
+| **Success outline** | 测试/发送等正向动作 | 白底 + 绿色描边 + `C_SUCCESS_TEXT` 字 |
+| **Warn outline** | 需谨慎的动作（暂停/测试触发） | 白底 + 琥珀描边 + `C_WARN_TEXT` 字 |
+| **Danger outline** | 破坏性动作（断网/删除） | 白底 + 红色描边 + `C_DANGER_TEXT` 字 |
+| **Chip** | 范围筛选/快捷勾选 | `C_PRIMARY_SOFT` 底 + `C_PRIMARY` 字，无描边 |
+| **Ghost/link** | 卡片内“查看/管理 →” | 透明底 + `C_PRIMARY` 字 |
+
+**规则**：同一屏最多 1 个 Primary；语义色只用于状态与描边，不再做大面积实心红/绿按钮；所有按钮必须显式设置 `text_color` 与 `hover_color`，不允许使用 CTk 默认浅色文字。
+
+## 3. 文字层级
 
 | 用途 | 字号 | 字重 | 颜色 |
 | --- | --- | --- | --- |
@@ -40,26 +66,16 @@
 
 只使用这 5 档；不要出现 13/15/16/18 混用。
 
-## 3. 圆角与边框
+## 4. 圆角与间距
 
-- 卡片：10–12
-- 按钮/输入框：8
-- 徽标/标签：999（胶囊）
-- 边框：1px `C_BORDER`；同一卡片内不要再嵌套描边。
+- 卡片：10–12；按钮/输入框：8；徽标：999
+- 边框：1px `C_BORDER`
+- 间距：`4 / 8 / 12 / 16 / 24 / 32`
+- 页面外边距 24；卡片内边距 16–20；卡片间距 12–16；表单行距 8–10
 
-## 4. 间距
+## 5. 对比度基线
 
-`4 / 8 / 12 / 16 / 24 / 32`
-
-- 页面外边距 24
-- 卡片内边距 16–20
-- 卡片间距 12–16
-- 区块间距 24
-- 表单行距 8–10
-
-## 5. 按钮配色约束
-
-- 主按钮：`C_PRIMARY` 填充 + 白字，一屏最多 1 个。
-- 次按钮：`C_PRIMARY_SOFT`/`C_NEUTRAL_BTN` + 深色字。
-- 危险操作：`C_DANGER_BG` + `C_DANGER` 字，避免大红填充。
-- 成功/警告色只做状态标签，不做普通按钮。
+- 正文/辅助文字 ≥ 4.5:1；
+- 主按钮白字 ≥ 6:1；
+- 浅色语义按钮文字 ≥ 5:1；
+- 11px 辅助文字不得使用低于 4.5:1 的灰。

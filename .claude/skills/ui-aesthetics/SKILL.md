@@ -96,13 +96,14 @@ description: Review and improve desktop UI aesthetics for CustomTkinter applicat
 
 | 类型 | 用途 | 样式 |
 | --- | --- | --- |
-| Primary | 页面唯一主操作（保存/发送） | 强调色填充，白字 |
-| Secondary | 次要操作（预览/刷新/导出） | 浅强调底或中性底，深色字 |
-| Ghost/Text | 第三级（查看全部/管理） | 透明底，强调色或次文字 |
-| Danger | 真正危险操作（断网/删除） | 浅红底 + 红字，不要大红填充 |
-| Success | 仅状态确认，不做普通按钮 | 绿色文字/浅绿底标签 |
+| **Primary** | 页面唯一主操作（保存/发送） | 深靛蓝实心 + 白字 |
+| **Secondary** | 次要操作（取消/推迟/复制/刷新） | 白底 + 浅灰描边 + 深色字 |
+| **Primary outline** | 次级蓝色动作（预览/导出/单次设定） | 白底 + 蓝色描边 + 强调色字 |
+| **Success/Warn/Danger outline** | 语义动作 | 白底 + 对应语义描边 + 深语义色字 |
+| **Chip** | 范围筛选/快捷勾选 | 浅强调底 + 强调色字，无描边 |
+| **Ghost/link** | 卡片内“查看/管理 →” | 透明底 + 强调色字 |
 
-同一屏最多一个 Primary；不要用彩色填充区分“不同功能”。
+同一屏最多一个 Primary；不要用大面积实心红/绿区分功能；所有按钮必须显式设置 `text_color` 与 `hover_color`，不允许使用 CTk 默认浅色文字。
 
 ### 3.2 卡片
 
@@ -146,6 +147,7 @@ description: Review and improve desktop UI aesthetics for CustomTkinter applicat
 - [ ] 顶部工具条在 980px 宽是否被裁切？
 - [ ] 同一屏是否出现 3 种以上彩色按钮？
 - [ ] 字号是否超过 4 种？正文对比度是否足够？
+- [ ] 按钮是否显式设置文字/悬停色？浅底深字、深底白字，对比度 ≥ 4.5:1？
 - [ ] 间距是否来自 token？卡片/表单/列表是否同一节奏？
 - [ ] 空状态是否有说明，而不是一个大空框？
 - [ ] 左右栏宽度是否合理（左栏不超过 1/3）？

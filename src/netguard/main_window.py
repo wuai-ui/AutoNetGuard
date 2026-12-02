@@ -63,22 +63,76 @@ C_SURFACE_ALT = '#F8F9FB'
 C_BORDER = '#E6E8EE'
 C_TEXT = '#1C2430'
 C_TEXT_SECONDARY = '#4E5A6B'
-C_MUTED = '#7C8798'
-C_PRIMARY = '#3E63DD'
-C_PRIMARY_HOVER = '#3354C4'
-C_PRIMARY_SOFT = '#EEF2FF'
-C_PRIMARY_SELECTED = '#E1E7FF'
-C_SUCCESS = '#2F855A'
+C_MUTED = '#667085'
+C_PRIMARY = '#3155C6'
+C_PRIMARY_HOVER = '#2747AD'
+C_PRIMARY_SOFT = '#E8EDFF'
+C_PRIMARY_SELECTED = '#D9E2FF'
+C_SUCCESS = '#276749'
 C_SUCCESS_TEXT = '#1F6F4A'
 C_SUCCESS_BG = '#EAF6EF'
-C_WARN = '#B7791F'
-C_WARN_TEXT = '#9A6212'
-C_WARN_BG = '#FDF6E7'
-C_DANGER = '#C53030'
+C_WARN = '#A15C12'
+C_WARN_TEXT = '#8A5610'
+C_WARN_BG = '#FBF1DC'
+C_DANGER = '#B42318'
 C_DANGER_TEXT = '#B42318'
-C_DANGER_BG = '#FDECEC'
-C_NEUTRAL_BTN = '#EEF0F3'
-C_NEUTRAL_HOVER = '#E3E7EC'
+C_DANGER_BG = '#FCE7E7'
+C_NEUTRAL_BTN = '#E9EDF3'
+C_NEUTRAL_HOVER = '#DDE3EB'
+C_SECONDARY_BG = '#FFFFFF'
+C_SECONDARY_HOVER = '#F3F5F9'
+C_SECONDARY_BORDER = '#D5DBE5'
+C_PRIMARY_BORDER = '#C9D4F5'
+C_SUCCESS_BORDER = '#C6DED1'
+C_WARN_BORDER = '#E6D2A5'
+C_DANGER_BORDER = '#EFC7C7'
+
+
+def _btn_style(kind: str) -> dict:
+    """统一按钮层级：实心主按钮 + 白底描边次按钮/语义按钮。"""
+    styles = {
+        'primary': {
+            'fg_color': C_PRIMARY,
+            'hover_color': C_PRIMARY_HOVER,
+            'text_color': '#FFFFFF',
+        },
+        'secondary': {
+            'fg_color': C_SECONDARY_BG,
+            'hover_color': C_SECONDARY_HOVER,
+            'text_color': C_TEXT,
+            'border_width': 1,
+            'border_color': C_SECONDARY_BORDER,
+        },
+        'primary_outline': {
+            'fg_color': C_SECONDARY_BG,
+            'hover_color': C_PRIMARY_SOFT,
+            'text_color': C_PRIMARY,
+            'border_width': 1,
+            'border_color': C_PRIMARY_BORDER,
+        },
+        'success_outline': {
+            'fg_color': C_SECONDARY_BG,
+            'hover_color': C_SUCCESS_BG,
+            'text_color': C_SUCCESS_TEXT,
+            'border_width': 1,
+            'border_color': C_SUCCESS_BORDER,
+        },
+        'warn_outline': {
+            'fg_color': C_SECONDARY_BG,
+            'hover_color': C_WARN_BG,
+            'text_color': C_WARN_TEXT,
+            'border_width': 1,
+            'border_color': C_WARN_BORDER,
+        },
+        'danger_outline': {
+            'fg_color': C_SECONDARY_BG,
+            'hover_color': C_DANGER_BG,
+            'text_color': C_DANGER_TEXT,
+            'border_width': 1,
+            'border_color': C_DANGER_BORDER,
+        },
+    }
+    return styles[kind]
 
 
 def _date_label(date_str: str) -> str:
@@ -485,9 +539,7 @@ class MainWindow:
             font=(_FONT, 12),
             height=32,
             width=96,
-            fg_color=C_DANGER_BG,
-            hover_color='#F8D7D7',
-            text_color=C_DANGER_TEXT,
+            **_btn_style('danger_outline'),
             command=lambda: self._run_async(
                 self.daemon.manual_disable,
                 lambda *_: self._refresh_dashboard(),
@@ -499,9 +551,7 @@ class MainWindow:
             font=(_FONT, 12),
             height=32,
             width=96,
-            fg_color=C_SUCCESS_BG,
-            hover_color='#D9EEE3',
-            text_color=C_SUCCESS_TEXT,
+            **_btn_style('success_outline'),
             command=lambda: self._run_async(
                 self.daemon.manual_enable,
                 lambda *_: self._refresh_dashboard(),
@@ -513,9 +563,7 @@ class MainWindow:
             font=(_FONT, 12),
             height=32,
             width=112,
-            fg_color=C_NEUTRAL_BTN,
-            hover_color=C_NEUTRAL_HOVER,
-            text_color=C_TEXT,
+            **_btn_style('secondary'),
             command=lambda: (
                 self.daemon.snooze(30),
                 self._refresh_dashboard(),
@@ -1024,9 +1072,7 @@ class MainWindow:
             text='💾 保存计划',
             font=(_FONT, 12, 'bold'),
             height=36,
-            fg_color=C_PRIMARY,
-            hover_color=C_PRIMARY_HOVER,
-            text_color='#FFFFFF',
+            **_btn_style('primary'),
             command=self._save_schedule_slot,
         )
         self._ed_save_btn.grid(
@@ -1037,9 +1083,7 @@ class MainWindow:
             text='🚀 立即发送',
             font=(_FONT, 12),
             height=36,
-            fg_color=C_SUCCESS_BG,
-            hover_color='#D9EEE3',
-            text_color=C_SUCCESS_TEXT,
+            **_btn_style('success_outline'),
             command=self._send_schedule_slot_now,
         )
         self._ed_send_btn.grid(
@@ -1050,9 +1094,7 @@ class MainWindow:
             text='清空内容',
             font=(_FONT, 12),
             height=36,
-            fg_color=C_NEUTRAL_BTN,
-            hover_color=C_NEUTRAL_HOVER,
-            text_color=C_TEXT,
+            **_btn_style('secondary'),
             command=self._clear_schedule_slot,
         )
         self._ed_clear_btn.grid(
@@ -1063,9 +1105,7 @@ class MainWindow:
             text='删除自定义',
             font=(_FONT, 12),
             height=36,
-            fg_color=C_DANGER_BG,
-            hover_color='#F8D7D7',
-            text_color=C_DANGER_TEXT,
+            **_btn_style('danger_outline'),
             command=self._delete_custom_slot,
         )
         self._ed_delete_btn.grid(
@@ -1756,9 +1796,7 @@ class MainWindow:
             text='🔍 只读预览最近一封（绝不发送）',
             font=(_FONT, 12, 'bold'),
             height=34,
-            fg_color=C_PRIMARY_SOFT,
-            hover_color=C_PRIMARY_SELECTED,
-            text_color=C_PRIMARY,
+            **_btn_style('primary_outline'),
             command=self._preview_latest_summary,
         ).grid(row=0, column=0, sticky='ew', padx=(0, 4), pady=(0, 4))
         ctk.CTkButton(
@@ -1766,9 +1804,7 @@ class MainWindow:
             text='📥 拉取今日草稿到下午档（仅暂存）',
             font=(_FONT, 12),
             height=34,
-            fg_color=C_NEUTRAL_BTN,
-            hover_color=C_NEUTRAL_HOVER,
-            text_color=C_TEXT,
+            **_btn_style('secondary'),
             command=lambda: self._manual_pull_summary(False),
         ).grid(row=0, column=1, sticky='ew', padx=(4, 0), pady=(0, 4))
         ctk.CTkButton(
@@ -1776,9 +1812,7 @@ class MainWindow:
             text='🚀 立即扫描并发送今日日报',
             font=(_FONT, 12),
             height=34,
-            fg_color=C_PRIMARY,
-            hover_color=C_PRIMARY_HOVER,
-            text_color='#FFFFFF',
+            **_btn_style('primary'),
             command=lambda: self._manual_pull_summary(True),
         ).grid(row=1, column=0, sticky='ew', padx=(0, 4), pady=(0, 0))
         ctk.CTkButton(
@@ -1786,9 +1820,7 @@ class MainWindow:
             text='⚡ 触发工作台日志',
             font=(_FONT, 12),
             height=34,
-            fg_color=C_WARN_BG,
-            hover_color='#F3E1B8',
-            text_color=C_WARN_TEXT,
+            **_btn_style('warn_outline'),
             command=self._manual_workbench_trigger,
         ).grid(row=1, column=1, sticky='ew', padx=(4, 0), pady=(0, 0))
 
@@ -2126,9 +2158,7 @@ class MainWindow:
             text='📤 导出选中日报 (.md / .txt)',
             font=(_FONT, 12, 'bold'),
             height=30,
-            fg_color=C_PRIMARY_SOFT,
-            hover_color=C_PRIMARY_SELECTED,
-            text_color=C_PRIMARY,
+            **_btn_style('primary_outline'),
             command=self._export_checked_history,
         ).pack(side='right')
 
@@ -2726,9 +2756,7 @@ class MainWindow:
             btns,
             text='⚡ 立即断网',
             height=34,
-            fg_color=C_DANGER_BG,
-            hover_color='#F8D7D7',
-            text_color=C_DANGER_TEXT,
+            **_btn_style('danger_outline'),
             command=lambda: self._run_async(
                 self.daemon.manual_disable,
                 lambda *_: self._refresh_network_page(),
@@ -2738,9 +2766,7 @@ class MainWindow:
             btns,
             text='🔌 立即开网',
             height=34,
-            fg_color=C_SUCCESS_BG,
-            hover_color='#D9EEE3',
-            text_color=C_SUCCESS_TEXT,
+            **_btn_style('success_outline'),
             command=lambda: self._run_async(
                 self.daemon.manual_enable,
                 lambda *_: self._refresh_network_page(),
@@ -2750,9 +2776,7 @@ class MainWindow:
             btns,
             text='⏰ 推迟 30 分钟断网',
             height=34,
-            fg_color=C_NEUTRAL_BTN,
-            hover_color=C_NEUTRAL_HOVER,
-            text_color=C_TEXT,
+            **_btn_style('secondary'),
             command=lambda: (
                 self.daemon.snooze(30),
                 self._refresh_network_page(),
@@ -2762,9 +2786,7 @@ class MainWindow:
             btns,
             text='⏰ 推迟 1 小时',
             height=34,
-            fg_color=C_NEUTRAL_BTN,
-            hover_color=C_NEUTRAL_HOVER,
-            text_color=C_TEXT,
+            **_btn_style('secondary'),
             command=lambda: (
                 self.daemon.snooze(60),
                 self._refresh_network_page(),
@@ -2774,9 +2796,7 @@ class MainWindow:
             btns,
             text='⏸ 暂停今日断网',
             height=34,
-            fg_color=C_WARN_BG,
-            hover_color='#F3E1B8',
-            text_color=C_WARN_TEXT,
+            **_btn_style('warn_outline'),
             command=lambda: (
                 self.daemon.toggle_pause_today(),
                 self._refresh_network_page(),
@@ -2818,9 +2838,7 @@ class MainWindow:
             text='设为单次断网',
             width=110,
             height=30,
-            fg_color=C_PRIMARY_SOFT,
-            hover_color=C_PRIMARY_SELECTED,
-            text_color=C_PRIMARY,
+            **_btn_style('primary_outline'),
             command=lambda: self._apply_oneoff('disable'),
         ).grid(row=0, column=3, padx=8)
 
@@ -2838,9 +2856,7 @@ class MainWindow:
             text='设为单次开网',
             width=110,
             height=30,
-            fg_color=C_NEUTRAL_BTN,
-            hover_color=C_NEUTRAL_HOVER,
-            text_color=C_TEXT,
+            **_btn_style('secondary'),
             command=lambda: self._apply_oneoff('enable'),
         ).grid(row=1, column=3, padx=8)
 
@@ -3151,7 +3167,7 @@ class MainWindow:
         _help_item('保存校验', '时间冲突、证书指纹与安全模式会在保存前检查')
         ctk.CTkLabel(
             help_card,
-            text='修改后请点击对应页面的保存按钮。',
+            text='修改后请在对应页面保存。',
             font=(_FONT, 11),
             text_color=C_MUTED,
             justify='left',
@@ -3265,9 +3281,7 @@ class MainWindow:
             text='📌 创建桌面快捷方式',
             font=(_FONT, 12),
             height=36,
-            fg_color=C_NEUTRAL_BTN,
-            hover_color=C_NEUTRAL_HOVER,
-            text_color=C_TEXT,
+            **_btn_style('secondary'),
             command=self.daemon.create_shortcut,
         ).pack(side='left', padx=10)
 
@@ -3363,9 +3377,7 @@ class MainWindow:
             text='✉️ 发测试邮件给自己（不发领导）',
             font=(_FONT, 12),
             height=36,
-            fg_color=C_SUCCESS_BG,
-            hover_color='#D9EEE3',
-            text_color=C_SUCCESS_TEXT,
+            **_btn_style('success_outline'),
             command=self._test_smtp_safe,
         ).pack(side='left', padx=8)
         ctk.CTkButton(
@@ -3373,9 +3385,7 @@ class MainWindow:
             text='📥 测试收件箱连接',
             font=(_FONT, 12),
             height=36,
-            fg_color=C_NEUTRAL_BTN,
-            hover_color=C_NEUTRAL_HOVER,
-            text_color=C_TEXT,
+            **_btn_style('secondary'),
             command=self._test_imap_safe,
         ).pack(side='left')
 
@@ -3525,9 +3535,7 @@ class MainWindow:
             text='🔐 获取当前证书指纹',
             font=(_FONT, 12),
             height=32,
-            fg_color=C_PRIMARY_SOFT,
-            hover_color=C_PRIMARY_SELECTED,
-            text_color=C_PRIMARY,
+            **_btn_style('primary_outline'),
             command=self._fetch_workbench_pin,
         ).pack(side='left', padx=(0, 8))
         ctk.CTkButton(
@@ -3535,9 +3543,7 @@ class MainWindow:
             text='⚡ 测试触发工作台日志（只发本人邮箱）',
             font=(_FONT, 12),
             height=32,
-            fg_color=C_WARN_BG,
-            hover_color='#F3E1B8',
-            text_color=C_WARN_TEXT,
+            **_btn_style('warn_outline'),
             command=self._test_workbench_trigger,
         ).pack(side='left')
         self._r_wb_status = ctk.CTkLabel(
