@@ -1,6 +1,6 @@
 # AutoNetGuard 交接文档（运维与二次开发）
 
-> 版本：`v2.2.8`  
+> 版本：`v2.2.9`  
 > 最后更新：2026-12-02  
 > 适用对象：接手本机部署、日常运维或继续开发的人  
 > 详细历史与逐条复盘见 [PROJECT_STATUS.md](PROJECT_STATUS.md)；踩坑清单见 [PITFALLS.md](PITFALLS.md)；安全说明见 [SECURITY.md](SECURITY.md)。
@@ -234,3 +234,4 @@ Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{
 - [PITFALLS.md](PITFALLS.md)：踩坑与经验清单
 - [WORKBENCH_INTEGRATION.md](WORKBENCH_INTEGRATION.md)：工作台接口逆向与集成记录
 - [SECURITY.md](SECURITY.md)：安全加固、ACL 与回滚
+- [.claude/skills/ui-aesthetics/SKILL.md](.claude/skills/ui-aesthetics/SKILL.md)：UI 审美、布局与配色规范

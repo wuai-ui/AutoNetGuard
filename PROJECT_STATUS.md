@@ -1,7 +1,7 @@
 # AutoNetGuard 开发交接文档与全过程复盘
 
 > 最后更新：2026-12-02  
-> 当前版本：`2.2.8`  
+> 当前版本：`2.2.9`  
 > 源码仓库：`D:\AutoNetGuard`（GitHub：`zfstorm/AutoNetGuard`）  
 > 运行形态：Windows 现代化多页面托盘应用（CustomTkinter + pystray），管理员权限，单实例  
 > 隐私声明：本文档与源码仓库**不包含任何真实邮箱账号、授权码、同事名单或个人日报内容**；真实运行配置仅保存在本机运行目录并已全部纳入 `.gitignore`。
@@ -182,6 +182,16 @@ AutoNetGuard 最初只是一个「每晚定时禁用网卡」的单文件小脚�
   - `get_network_window()` 与 `scheduler.py` 节假日口径统一；`daemon.py` 修正 `'errors'`；`_flush_outbox()` 按批次 ID 归并保留并发入队项；远程命令补齐联网窗口校验；
   - 性能优化：历史同步改为 50 封/批 `UID FETCH`（兼容 `UID` 前置/后置双格式 + 单封降级），历史页改由 `ReportHistoryStore.version` 驱动增量刷新，定时计划页「今日实际」复用后端窗口夹紧时间。
 
+### 问题 17：界面偏网页后台、布局刻板且浪费空间
+- **现象**：总览 2×2 KPI 卡片内容挤在左上、下半大面积空白；设置页是整页大白卡 + 左窄表单 + 右侧大片空白；980px 窄屏下定时计划统计行、晚报操作按钮、历史页统计/提示被裁切；蓝/绿/橙/红彩色按钮同时出现，偏网页后台感。
+- **解决方案**（[main_window.py](src/netguard/main_window.py) + 项目 skill）：
+  - 新增 `.claude/skills/ui-aesthetics/`：桌面 UI 审美原则、审查清单、配色/布局 token、CustomTkinter 实现要点；
+  - 全局配色改为石墨侧栏 + 低饱和靛蓝 + 中性表面；侧栏选中改为浅表面 + 左侧强调条；
+  - 总览改为 **三列 KPI**（网络状态/早报库存/晚报扫描）+ 整行提醒 + 整行日志，使用大数字和短说明；
+  - 设置页增加右侧「配置提示」栏，表单宽度收敛；历史页统计/提示改为独立行并支持换行；
+  - 定时计划/晚报操作按钮改为 **2×2 自适应网格**，修复 980px 下按钮与提示裁切；
+  - 统一按钮层级：主操作靛蓝填充，其余中性/浅色语义，减少高饱和红绿大按钮。
+
 ---
 
 ## 3. 系统架构与目录结构
@@ -213,13 +223,14 @@ D:\AutoNetGuard\
 ├─ PROJECT_STATUS.md             # 本开发交接与复盘文档
 ├─ WORKBENCH_INTEGRATION.md      # 工作台日志机器人接口逆向与集成记录
 ├─ SECURITY.md                   # 安全防护现状、加固记录与剩余 IT 事项
+├─ .claude\skills\ui-aesthetics\ # 项目级 UI 审美与布局规范 skill
 ├─ .gitignore                    # 已排除 mail.ini / state.json / report_history.json / guard.log 等
 ├─ assets\
 │  └─ AutoNetGuard.ico           # 应用/窗口图标
 ├─ src\
 │  ├─ auto_net_guard.py          # 程序入口、--check 自检、--show 立即打开主界面
 │  └─ netguard\
-│     ├─ __init__.py             # 版本号（2.2.8）、APP_NAME
+│     ├─ __init__.py             # 版本号（2.2.9）、APP_NAME
 │     ├─ paths.py                # 数据文件与日志路径统一管理
 │     ├─ logging_utils.py        # 每行时间戳日志、30 天自动滚动裁剪
 │     ├─ config.py               # GuardConfig / RuntimeState 读写与迁移

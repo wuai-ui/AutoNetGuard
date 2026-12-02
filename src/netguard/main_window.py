@@ -52,25 +52,33 @@ _WEEKDAYS = '一二三四五六日'
 # 历史日报：分页大小（自动刷新由 ReportHistoryStore.version 驱动，不再硬编码时间）
 _HISTORY_PAGE_SIZE = 20
 
-# 现代浅色商务配色（Slate + Blue + Emerald + Amber + Rose）
-C_SIDEBAR = '#0F172A'
-C_SIDEBAR_HOVER = '#1E293B'
-C_SIDEBAR_ACTIVE = '#2563EB'
-C_CANVAS = '#F1F5F9'
+# 安静桌面风配色：石墨侧栏 + 低饱和靛蓝 + 中性表面
+C_SIDEBAR = '#161C24'
+C_SIDEBAR_HOVER = '#212A36'
+C_SIDEBAR_ACTIVE = '#243044'
+C_SIDEBAR_TEXT = '#C7CFDA'
+C_CANVAS = '#F5F6F8'
 C_CARD = '#FFFFFF'
-C_BORDER = '#E2E8F0'
-C_TEXT = '#0F172A'
-C_MUTED = '#64748B'
-C_PRIMARY = '#2563EB'
-C_PRIMARY_HOVER = '#1D4ED8'
-C_SUCCESS = '#059669'
-C_SUCCESS_BG = '#ECFDF5'
-C_WARN = '#D97706'
-C_WARN_BG = '#FFFBEB'
-C_DANGER = '#DC2626'
-C_DANGER_BG = '#FEF2F2'
-C_NEUTRAL_BTN = '#E2E8F0'
-C_NEUTRAL_HOVER = '#CBD5E1'
+C_SURFACE_ALT = '#F8F9FB'
+C_BORDER = '#E6E8EE'
+C_TEXT = '#1C2430'
+C_TEXT_SECONDARY = '#4E5A6B'
+C_MUTED = '#7C8798'
+C_PRIMARY = '#3E63DD'
+C_PRIMARY_HOVER = '#3354C4'
+C_PRIMARY_SOFT = '#EEF2FF'
+C_PRIMARY_SELECTED = '#E1E7FF'
+C_SUCCESS = '#2F855A'
+C_SUCCESS_TEXT = '#1F6F4A'
+C_SUCCESS_BG = '#EAF6EF'
+C_WARN = '#B7791F'
+C_WARN_TEXT = '#9A6212'
+C_WARN_BG = '#FDF6E7'
+C_DANGER = '#C53030'
+C_DANGER_TEXT = '#B42318'
+C_DANGER_BG = '#FDECEC'
+C_NEUTRAL_BTN = '#EEF0F3'
+C_NEUTRAL_HOVER = '#E3E7EC'
 
 
 def _date_label(date_str: str) -> str:
@@ -109,7 +117,7 @@ def _int_or(value: str, default: int) -> int:
 def _make_card(parent, **kwargs) -> ctk.CTkFrame:
     opts = {
         'fg_color': C_CARD,
-        'corner_radius': 12,
+        'corner_radius': 10,
         'border_width': 1,
         'border_color': C_BORDER,
     }
@@ -130,6 +138,7 @@ class MainWindow:
         self._selected_slot_item: Optional[ScheduledMail] = None
         self._slot_widgets: dict[str, ctk.CTkButton] = {}
         self._nav_buttons: dict[str, ctk.CTkButton] = {}
+        self._nav_indicators: dict[str, ctk.CTkFrame] = {}
         self._pages: dict[str, ctk.CTkFrame] = {}
         self._last_dashboard_sig: tuple = ()
 
@@ -213,20 +222,43 @@ class MainWindow:
             brand,
             text=f'v{__version__} · 智能守护与汇报',
             font=(_FONT, 11),
-            text_color='#94A3B8',
+            text_color='#8A94A6',
         ).pack(anchor='w', pady=(2, 0))
 
+        ctk.CTkLabel(
+            sidebar,
+            text='工作区',
+            font=(_FONT, 10, 'bold'),
+            text_color='#6B7688',
+            anchor='w',
+        ).grid(row=1, column=0, sticky='ew', padx=20, pady=(2, 2))
+
         nav_items = [
-            ('dashboard', '🏠  总览工作台', 1),
-            ('schedule', '📅  定时计划', 2),
-            ('summary', '📨  晚报自动扫描', 3),
-            ('history', '📚  历史日报', 4),
-            ('network', '🌐  网卡控制', 5),
-            ('logs', '📋  运行日志', 6),
+            ('dashboard', '🏠  总览工作台', 2),
+            ('schedule', '📅  定时计划', 3),
+            ('summary', '📨  晚报自动扫描', 4),
+            ('history', '📚  历史日报', 5),
+            ('network', '🌐  网卡控制', 6),
+            ('logs', '📋  运行日志', 7),
         ]
         for key, label, row in nav_items:
+            row_frame = ctk.CTkFrame(
+                sidebar, fg_color='transparent', height=40
+            )
+            row_frame.grid(
+                row=row, column=0, sticky='ew', padx=10, pady=2
+            )
+            row_frame.grid_columnconfigure(1, weight=1)
+            indicator = ctk.CTkFrame(
+                row_frame,
+                width=3,
+                height=22,
+                fg_color='transparent',
+                corner_radius=2,
+            )
+            indicator.grid(row=0, column=0, sticky='ns', padx=(0, 6))
             btn = ctk.CTkButton(
-                sidebar,
+                row_frame,
                 text=label,
                 font=(_FONT, 13),
                 anchor='w',
@@ -234,19 +266,37 @@ class MainWindow:
                 corner_radius=8,
                 fg_color='transparent',
                 hover_color=C_SIDEBAR_HOVER,
-                text_color='#CBD5E1',
+                text_color=C_SIDEBAR_TEXT,
                 command=lambda k=key: self.switch_page(k),
             )
-            btn.grid(row=row, column=0, sticky='ew', padx=12, pady=3)
+            btn.grid(row=0, column=1, sticky='ew')
             self._nav_buttons[key] = btn
+            self._nav_indicators[key] = indicator
 
         # 底部分割线 + 设置页入口
         ctk.CTkFrame(
-            sidebar, height=1, fg_color='#1E293B'
+            sidebar, height=1, fg_color='#232B37'
         ).grid(row=9, column=0, sticky='ew', padx=16, pady=(6, 8))
 
+        settings_row = ctk.CTkFrame(
+            sidebar, fg_color='transparent', height=40
+        )
+        settings_row.grid(
+            row=10, column=0, sticky='ew', padx=10, pady=(0, 8)
+        )
+        settings_row.grid_columnconfigure(1, weight=1)
+        settings_indicator = ctk.CTkFrame(
+            settings_row,
+            width=3,
+            height=22,
+            fg_color='transparent',
+            corner_radius=2,
+        )
+        settings_indicator.grid(
+            row=0, column=0, sticky='ns', padx=(0, 6)
+        )
         settings_btn = ctk.CTkButton(
-            sidebar,
+            settings_row,
             text='⚙️  系统设置',
             font=(_FONT, 13),
             anchor='w',
@@ -254,19 +304,18 @@ class MainWindow:
             corner_radius=8,
             fg_color='transparent',
             hover_color=C_SIDEBAR_HOVER,
-            text_color='#CBD5E1',
+            text_color=C_SIDEBAR_TEXT,
             command=lambda: self.switch_page('settings'),
         )
-        settings_btn.grid(
-            row=10, column=0, sticky='ew', padx=12, pady=(0, 8)
-        )
+        settings_btn.grid(row=0, column=1, sticky='ew')
         self._nav_buttons['settings'] = settings_btn
+        self._nav_indicators['settings'] = settings_indicator
 
         self._sidebar_status_lbl = ctk.CTkLabel(
             sidebar,
             text='● 检测网络中…',
             font=(_FONT, 11),
-            text_color='#94A3B8',
+            text_color='#8A94A6',
             anchor='w',
         )
         self._sidebar_status_lbl.grid(
@@ -302,14 +351,21 @@ class MainWindow:
             if name == key:
                 btn.configure(
                     fg_color=C_SIDEBAR_ACTIVE,
-                    hover_color=C_PRIMARY_HOVER,
+                    hover_color=C_SIDEBAR_HOVER,
                     text_color='#FFFFFF',
                 )
             else:
                 btn.configure(
                     fg_color='transparent',
                     hover_color=C_SIDEBAR_HOVER,
-                    text_color='#CBD5E1',
+                    text_color=C_SIDEBAR_TEXT,
+                )
+            indicator = self._nav_indicators.get(name)
+            if indicator is not None:
+                indicator.configure(
+                    fg_color=C_PRIMARY
+                    if name == key
+                    else 'transparent'
                 )
         self.refresh_current_page()
 
@@ -393,13 +449,13 @@ class MainWindow:
         page = ctk.CTkScrollableFrame(
             self._content_host, fg_color=C_CANVAS, corner_radius=0
         )
-        page.grid_columnconfigure((0, 1), weight=1)
+        page.grid_columnconfigure((0, 1, 2), weight=1, uniform='dash')
         self._pages['dashboard'] = page
 
         # 顶部标题与快捷条
         head = ctk.CTkFrame(page, fg_color='transparent')
         head.grid(
-            row=0, column=0, columnspan=2, sticky='ew', padx=22, pady=(18, 12)
+            row=0, column=0, columnspan=3, sticky='ew', padx=22, pady=(18, 12)
         )
         ctk.CTkLabel(
             head,
@@ -414,7 +470,7 @@ class MainWindow:
             font=(_FONT, 12, 'bold'),
             corner_radius=14,
             fg_color=C_SUCCESS_BG,
-            text_color=C_SUCCESS,
+            text_color=C_SUCCESS_TEXT,
             padx=14,
             pady=4,
         )
@@ -429,9 +485,9 @@ class MainWindow:
             font=(_FONT, 12),
             height=32,
             width=96,
-            fg_color='#FEE2E2',
-            hover_color='#FECACA',
-            text_color=C_DANGER,
+            fg_color=C_DANGER_BG,
+            hover_color='#F8D7D7',
+            text_color=C_DANGER_TEXT,
             command=lambda: self._run_async(
                 self.daemon.manual_disable,
                 lambda *_: self._refresh_dashboard(),
@@ -444,8 +500,8 @@ class MainWindow:
             height=32,
             width=96,
             fg_color=C_SUCCESS_BG,
-            hover_color='#D1FAE5',
-            text_color=C_SUCCESS,
+            hover_color='#D9EEE3',
+            text_color=C_SUCCESS_TEXT,
             command=lambda: self._run_async(
                 self.daemon.manual_enable,
                 lambda *_: self._refresh_dashboard(),
@@ -466,115 +522,93 @@ class MainWindow:
             ),
         ).pack(side='left', padx=4)
 
-        # 2×2 KPI 卡片
-        # 卡片 1：网络定时
-        c1 = _make_card(page)
-        c1.grid(row=1, column=0, sticky='nsew', padx=(22, 8), pady=8)
-        ctk.CTkLabel(
-            c1,
-            text='🌐 网卡定时守护',
-            font=(_FONT, 14, 'bold'),
-            text_color=C_TEXT,
-        ).pack(anchor='w', padx=16, pady=(14, 6))
-        self._dash_net_plan = ctk.CTkLabel(
-            c1,
-            text='',
-            font=(_FONT, 12),
-            text_color='#334155',
-            justify='left',
-            wraplength=390,
-        )
-        self._dash_net_plan.pack(anchor='w', padx=16, pady=(0, 10))
-        ctk.CTkButton(
-            c1,
-            text='管理网卡与单次定时 →',
-            font=(_FONT, 12),
-            height=30,
-            fg_color='#EFF6FF',
-            hover_color='#DBEAFE',
-            text_color=C_PRIMARY,
-            command=lambda: self.switch_page('network'),
-        ).pack(anchor='w', padx=16, pady=(0, 14))
+        # 三列 KPI 卡片：小标题 + 大状态 + 说明 + 文字链接
+        def _build_kpi(column: int, title: str, link_text: str, link_command):
+            card = _make_card(page)
+            card.grid(
+                row=1,
+                column=column,
+                sticky='nsew',
+                padx=(
+                    22 if column == 0 else 10,
+                    22 if column == 2 else 10,
+                ),
+                pady=8,
+            )
+            ctk.CTkLabel(
+                card,
+                text=title,
+                font=(_FONT, 11),
+                text_color=C_MUTED,
+            ).pack(anchor='w', padx=18, pady=(16, 2))
+            value = ctk.CTkLabel(
+                card,
+                text='—',
+                font=(_FONT, 24, 'bold'),
+                text_color=C_TEXT,
+            )
+            value.pack(anchor='w', padx=18)
+            detail = ctk.CTkLabel(
+                card,
+                text='',
+                font=(_FONT, 11),
+                text_color=C_TEXT_SECONDARY,
+                justify='left',
+                anchor='w',
+                wraplength=190,
+            )
+            detail.pack(anchor='w', padx=16, pady=(4, 10))
+            ctk.CTkButton(
+                card,
+                text=link_text,
+                font=(_FONT, 11),
+                height=26,
+                width=110,
+                fg_color='transparent',
+                hover_color=C_PRIMARY_SOFT,
+                text_color=C_PRIMARY,
+                command=link_command,
+            ).pack(anchor='w', padx=14, pady=(0, 12))
+            return value, detail
 
-        # 卡片 2：早报库存
-        c2 = _make_card(page)
-        c2.grid(row=1, column=1, sticky='nsew', padx=(8, 22), pady=8)
-        ctk.CTkLabel(
-            c2,
-            text='☀️ 早上工作计划库存（每天仅发 1 次）',
-            font=(_FONT, 14, 'bold'),
-            text_color=C_TEXT,
-        ).pack(anchor='w', padx=16, pady=(14, 6))
-        self._dash_plan_info = ctk.CTkLabel(
-            c2,
-            text='',
-            font=(_FONT, 12),
-            text_color='#334155',
-            justify='left',
-            wraplength=390,
+        self._dash_net_value, self._dash_net_plan = _build_kpi(
+            0, '🌐 网络状态', '管理网卡 →',
+            lambda: self.switch_page('network'),
         )
-        self._dash_plan_info.pack(anchor='w', padx=16, pady=(0, 10))
-        ctk.CTkButton(
-            c2,
-            text='去编写下个工作日计划 →',
-            font=(_FONT, 12),
-            height=30,
-            fg_color=C_PRIMARY,
-            hover_color=C_PRIMARY_HOVER,
-            text_color='#FFFFFF',
-            command=lambda: self.show('schedule_tomorrow'),
-        ).pack(anchor='w', padx=16, pady=(0, 14))
-
-        # 卡片 3：傍晚 3 次日报扫描
-        c3 = _make_card(page)
-        c3.grid(row=2, column=0, sticky='nsew', padx=(22, 8), pady=8)
-        ctk.CTkLabel(
-            c3,
-            text='🌙 傍晚日报自动扫描（精准 3 次）',
-            font=(_FONT, 14, 'bold'),
-            text_color=C_TEXT,
-        ).pack(anchor='w', padx=16, pady=(14, 6))
-        self._dash_summary_info = ctk.CTkLabel(
-            c3,
-            text='',
-            font=(_FONT, 12),
-            text_color='#334155',
-            justify='left',
-            wraplength=390,
+        self._dash_plan_value, self._dash_plan_info = _build_kpi(
+            1, '☀️ 早报库存', '去编写 →',
+            lambda: self.show('schedule_tomorrow'),
         )
-        self._dash_summary_info.pack(anchor='w', padx=16, pady=(0, 10))
-        ctk.CTkButton(
-            c3,
-            text='查看扫描时间轴与预览 →',
-            font=(_FONT, 12),
-            height=30,
-            fg_color='#EFF6FF',
-            hover_color='#DBEAFE',
-            text_color=C_PRIMARY,
-            command=lambda: self.switch_page('summary'),
-        ).pack(anchor='w', padx=16, pady=(0, 14))
+        self._dash_scan_value, self._dash_summary_info = _build_kpi(
+            2, '🌙 晚报扫描', '查看时间轴 →',
+            lambda: self.switch_page('summary'),
+        )
 
-        # 卡片 4：待处理提醒
+        # 待处理提醒（整行，内容少时高度自然收缩）
         c4 = _make_card(page)
-        c4.grid(row=2, column=1, sticky='nsew', padx=(8, 22), pady=8)
+        c4.grid(
+            row=2, column=0, columnspan=3, sticky='ew',
+            padx=22, pady=8,
+        )
         ctk.CTkLabel(
             c4,
             text='🔔 待处理重要提醒',
             font=(_FONT, 14, 'bold'),
             text_color=C_TEXT,
-        ).pack(anchor='w', padx=16, pady=(14, 6))
+        ).pack(anchor='w', padx=18, pady=(14, 4))
         self._dash_alerts_box = ctk.CTkFrame(c4, fg_color='transparent')
         self._dash_alerts_box.pack(
-            fill='x', padx=16, pady=(0, 14)
+            fill='x', padx=18, pady=(0, 12)
         )
 
         # 底部：最近运行动态
         log_card = _make_card(page)
         log_card.grid(
-            row=3, column=0, columnspan=2, sticky='nsew', padx=22, pady=(8, 20)
+            row=3, column=0, columnspan=3, sticky='ew',
+            padx=22, pady=(8, 20),
         )
         log_head = ctk.CTkFrame(log_card, fg_color='transparent')
-        log_head.pack(fill='x', padx=16, pady=(12, 6))
+        log_head.pack(fill='x', padx=18, pady=(12, 6))
         ctk.CTkLabel(
             log_head,
             text='📋 最近运行动态',
@@ -594,15 +628,15 @@ class MainWindow:
         ).pack(side='right')
         self._dash_log_box = ctk.CTkTextbox(
             log_card,
-            height=150,
+            height=140,
             font=(_MONO, 11),
-            fg_color='#F8FAFC',
-            text_color='#334155',
+            fg_color=C_SURFACE_ALT,
+            text_color=C_TEXT_SECONDARY,
             border_width=1,
             border_color=C_BORDER,
         )
         self._dash_log_box.pack(
-            fill='both', expand=True, padx=16, pady=(0, 14)
+            fill='x', padx=18, pady=(0, 16)
         )
 
     def _refresh_dashboard(self, only_if_changed: bool = False) -> None:
@@ -631,23 +665,32 @@ class MainWindow:
             self._dash_net_badge.configure(
                 text='● 网络已断开',
                 fg_color=C_DANGER_BG,
-                text_color=C_DANGER,
+                text_color=C_DANGER_TEXT,
+            )
+            self._dash_net_value.configure(
+                text='离线', text_color=C_DANGER_TEXT
             )
         elif self.daemon.is_paused_today():
             self._dash_net_badge.configure(
                 text='● 今日暂停断网',
                 fg_color=C_WARN_BG,
-                text_color=C_WARN,
+                text_color=C_WARN_TEXT,
+            )
+            self._dash_net_value.configure(
+                text='暂停', text_color=C_WARN_TEXT
             )
         else:
             self._dash_net_badge.configure(
                 text='● 网络正常在线',
                 fg_color=C_SUCCESS_BG,
-                text_color=C_SUCCESS,
+                text_color=C_SUCCESS_TEXT,
+            )
+            self._dash_net_value.configure(
+                text='在线', text_color=C_SUCCESS_TEXT
             )
 
         self._dash_net_plan.configure(
-            text=f'管理网卡：{adapter_disp}\n{plan_text}'
+            text=f'{adapter_disp}\n{plan_text}'
         )
 
         if not stock['today_is_workday']:
@@ -662,17 +705,34 @@ class MainWindow:
             if stock['next_workday_ready']
             else '⚠️ 尚未编写！'
         )
+        self._dash_plan_value.configure(
+            text=f'{stock["consecutive_days"]} 天'
+        )
         self._dash_plan_info.configure(
             text=(
-                f'今日早报：{today_m}\n'
+                f'今日：{today_m}\n'
                 f'下个工作日（{_date_label(next_d)}）：{next_m}\n'
-                f'未来工作日连续库存：{stock["consecutive_days"]} 天'
-                f'（共 {stock["total_future_days"]} 篇已写）'
+                f'连续库存 {stock["consecutive_days"]} 天 · '
+                f'共 {stock["total_future_days"]} 篇'
             ),
             text_color=(
-                C_WARN if not stock['next_workday_ready'] else '#334155'
+                C_WARN if not stock['next_workday_ready'] else C_TEXT_SECONDARY
             ),
         )
+
+        sent_any = any(s['status'] == 'sent' for s in scans)
+        if sent_any:
+            self._dash_scan_value.configure(
+                text='已发送', text_color=C_SUCCESS_TEXT
+            )
+        elif scans:
+            self._dash_scan_value.configure(
+                text=scans[0]['time'], text_color=C_PRIMARY
+            )
+        else:
+            self._dash_scan_value.configure(
+                text='—', text_color=C_MUTED
+            )
 
         scan_lines = []
         icon_map = {
@@ -685,7 +745,7 @@ class MainWindow:
         for s in scans:
             scan_lines.append(
                 f'{icon_map.get(s["status"], "⏳")} '
-                f'第{s["slot"]}次 {s["time"]} — {s["detail"]}'
+                f'第{s["slot"]}次 {s["time"]} · {s["detail"]}'
             )
         self._dash_summary_info.configure(text='\n'.join(scan_lines))
 
@@ -696,16 +756,17 @@ class MainWindow:
                 self._dash_alerts_box,
                 text='✅ 一切正常，当前无待处理告警。',
                 font=(_FONT, 12),
-                text_color=C_SUCCESS,
+                text_color=C_SUCCESS_TEXT,
             ).pack(anchor='w', pady=6)
         else:
             for a in alerts:
-                fg = C_DANGER if a['level'] == 'danger' else C_WARN
+                is_danger = a['level'] == 'danger'
+                fg_text = C_DANGER_TEXT if is_danger else C_WARN_TEXT
                 row = ctk.CTkFrame(
                     self._dash_alerts_box,
                     fg_color=(
                         C_DANGER_BG
-                        if a['level'] == 'danger'
+                        if is_danger
                         else C_WARN_BG
                     ),
                     corner_radius=8,
@@ -715,7 +776,7 @@ class MainWindow:
                     row,
                     text=f'⚠️ {a["title"]}',
                     font=(_FONT, 12, 'bold'),
-                    text_color=fg,
+                    text_color=fg_text,
                 ).pack(side='left', padx=10, pady=6)
                 ctk.CTkButton(
                     row,
@@ -723,8 +784,9 @@ class MainWindow:
                     width=52,
                     height=24,
                     font=(_FONT, 11),
-                    fg_color=fg,
-                    hover_color=fg,
+                    fg_color='transparent',
+                    hover_color='#F3D6D6' if is_danger else '#F3E1B8',
+                    text_color=fg_text,
                     command=lambda p=a['action_page']: self.show(p),
                 ).pack(side='right', padx=8, pady=5)
 
@@ -769,11 +831,18 @@ class MainWindow:
         self._sched_stock_lbl = ctk.CTkLabel(
             top_inner,
             text='',
-            font=(_FONT, 12),
+            font=(_FONT, 11),
             text_color=C_MUTED,
             anchor='w',
+            justify='left',
         )
         self._sched_stock_lbl.pack(fill='x', pady=(4, 8))
+        top_inner.bind(
+            '<Configure>',
+            lambda e: self._sched_stock_lbl.configure(
+                wraplength=max(420, e.width - 20)
+            ),
+        )
 
         row2 = ctk.CTkFrame(top_inner, fg_color='transparent')
         row2.pack(fill='x')
@@ -815,6 +884,7 @@ class MainWindow:
             width=112,
             fg_color=C_PRIMARY,
             hover_color=C_PRIMARY_HOVER,
+            text_color='#FFFFFF',
             command=self._open_custom_schedule_dialog,
         ).pack(side='right', padx=4)
         ctk.CTkButton(
@@ -823,8 +893,8 @@ class MainWindow:
             font=(_FONT, 12),
             height=30,
             width=140,
-            fg_color='#EFF6FF',
-            hover_color='#DBEAFE',
+            fg_color=C_PRIMARY_SOFT,
+            hover_color=C_PRIMARY_SELECTED,
             text_color=C_PRIMARY,
             command=self._select_next_workday_morning,
         ).pack(side='right', padx=4)
@@ -928,7 +998,7 @@ class MainWindow:
         ).pack(side='left')
         ctk.CTkLabel(
             body_hdr,
-            text='🔒 每日早/晚报仅发 1 次；手写晚报优先于扫描',
+            text='🔒 每日仅发 1 次',
             font=(_FONT, 11),
             text_color=C_MUTED,
         ).pack(side='right')
@@ -936,7 +1006,7 @@ class MainWindow:
         self._ed_body = ctk.CTkTextbox(
             editor,
             font=(_FONT, 13),
-            fg_color='#F8FAFC',
+            fg_color=C_SURFACE_ALT,
             border_width=1,
             border_color=C_BORDER,
             corner_radius=8,
@@ -948,52 +1018,59 @@ class MainWindow:
         # 底部操作按钮条
         bar = ctk.CTkFrame(editor, fg_color='transparent')
         bar.grid(row=5, column=0, sticky='ew', padx=18, pady=(0, 16))
+        bar.grid_columnconfigure((0, 1), weight=1)
         self._ed_save_btn = ctk.CTkButton(
             bar,
             text='💾 保存计划',
             font=(_FONT, 12, 'bold'),
             height=36,
-            width=112,
             fg_color=C_PRIMARY,
             hover_color=C_PRIMARY_HOVER,
+            text_color='#FFFFFF',
             command=self._save_schedule_slot,
         )
-        self._ed_save_btn.pack(side='left')
+        self._ed_save_btn.grid(
+            row=0, column=0, sticky='ew', padx=(0, 4), pady=(0, 4)
+        )
         self._ed_send_btn = ctk.CTkButton(
             bar,
             text='🚀 立即发送',
             font=(_FONT, 12),
             height=36,
-            width=102,
-            fg_color=C_SUCCESS,
-            hover_color='#047857',
+            fg_color=C_SUCCESS_BG,
+            hover_color='#D9EEE3',
+            text_color=C_SUCCESS_TEXT,
             command=self._send_schedule_slot_now,
         )
-        self._ed_send_btn.pack(side='left', padx=(8, 0))
+        self._ed_send_btn.grid(
+            row=0, column=1, sticky='ew', padx=(4, 0), pady=(0, 4)
+        )
         self._ed_clear_btn = ctk.CTkButton(
             bar,
             text='清空内容',
             font=(_FONT, 12),
             height=36,
-            width=84,
             fg_color=C_NEUTRAL_BTN,
             hover_color=C_NEUTRAL_HOVER,
             text_color=C_TEXT,
             command=self._clear_schedule_slot,
         )
-        self._ed_clear_btn.pack(side='left', padx=(8, 0))
+        self._ed_clear_btn.grid(
+            row=1, column=0, sticky='ew', padx=(0, 4)
+        )
         self._ed_delete_btn = ctk.CTkButton(
             bar,
             text='删除自定义',
             font=(_FONT, 12),
             height=36,
-            width=92,
             fg_color=C_DANGER_BG,
-            hover_color='#FECACA',
-            text_color=C_DANGER,
+            hover_color='#F8D7D7',
+            text_color=C_DANGER_TEXT,
             command=self._delete_custom_slot,
         )
-        self._ed_delete_btn.pack(side='left', padx=(8, 0))
+        self._ed_delete_btn.grid(
+            row=1, column=1, sticky='ew', padx=(4, 0)
+        )
 
         self._set_editor_state(False, False)
 
@@ -1075,8 +1152,9 @@ class MainWindow:
             text=(
                 f'上午 {settings.morning_time} / 傍晚 {settings.afternoon_time}'
                 f'（今日实际 {morning_actual} / {afternoon_actual}，'
-                f'±5 分钟随机）｜ 自动跳过周末与节假日 ｜ '
-                f'未来工作日连续库存：{stock["consecutive_days"]} 天 ｜ {next_hint}'
+                f'±5 分钟随机）\n'
+                f'自动跳过周末与节假日 ｜ 连续库存 '
+                f'{stock["consecutive_days"]} 天 ｜ {next_hint}'
             ),
             text_color=(
                 C_WARN if not stock['next_workday_ready'] else C_MUTED
@@ -1196,8 +1274,8 @@ class MainWindow:
                 anchor='w',
                 height=32,
                 corner_radius=6,
-                fg_color='#F1F5F9' if is_work_day else '#FEF3C7',
-                hover_color='#E2E8F0',
+                fg_color=C_SURFACE_ALT if is_work_day else C_WARN_BG,
+                hover_color=C_NEUTRAL_HOVER,
                 text_color=C_TEXT if is_work_day else C_WARN,
                 command=lambda d=d_str: self._toggle_date_group(d),
             )
@@ -1228,8 +1306,8 @@ class MainWindow:
                     anchor='w',
                     height=32,
                     corner_radius=6,
-                    fg_color='#DBEAFE' if is_sel else 'transparent',
-                    hover_color='#EFF6FF',
+                    fg_color=C_PRIMARY_SELECTED if is_sel else 'transparent',
+                    hover_color=C_PRIMARY_SOFT,
                     text_color=C_PRIMARY if is_sel else st_color,
                     command=lambda e=entry: self._select_slot(e),
                 )
@@ -1306,7 +1384,7 @@ class MainWindow:
             self._set_editor_state(False, False)
             self._ed_status_lbl.configure(
                 text='🔒 已发送（每天仅限 1 次，已锁定只读）',
-                text_color=C_SUCCESS,
+                text_color=C_SUCCESS_TEXT,
             )
         elif item is None:
             self._ed_status_lbl.configure(
@@ -1316,7 +1394,7 @@ class MainWindow:
         elif item.status == 'failed':
             self._ed_status_lbl.configure(
                 text=f'发送失败：{item.last_error[:45]}',
-                text_color=C_DANGER,
+                text_color=C_DANGER_TEXT,
             )
         else:
             self._ed_status_lbl.configure(
@@ -1327,7 +1405,7 @@ class MainWindow:
         if reload_list:
             for sid, btn in self._slot_widgets.items():
                 if sid == meta['id']:
-                    btn.configure(fg_color='#DBEAFE', text_color=C_PRIMARY)
+                    btn.configure(fg_color=C_PRIMARY_SELECTED, text_color=C_PRIMARY)
                 else:
                     m = self._all_slot_metas.get(sid)
                     if m:
@@ -1383,7 +1461,7 @@ class MainWindow:
         self._refresh_schedule_list()
         self._ed_status_lbl.configure(
             text='💾 已保存！到点将自动发送。',
-            text_color=C_SUCCESS,
+            text_color=C_SUCCESS_TEXT,
         )
 
     def _send_schedule_slot_now(self) -> None:
@@ -1578,6 +1656,8 @@ class MainWindow:
             text='确定创建',
             height=34,
             fg_color=C_PRIMARY,
+            hover_color=C_PRIMARY_HOVER,
+            text_color='#FFFFFF',
             command=confirm,
         ).pack(side='right')
         ctk.CTkButton(
@@ -1585,6 +1665,7 @@ class MainWindow:
             text='取消',
             height=34,
             fg_color=C_NEUTRAL_BTN,
+            hover_color=C_NEUTRAL_HOVER,
             text_color=C_TEXT,
             command=dlg.destroy,
         ).pack(side='right', padx=(0, 8))
@@ -1617,7 +1698,7 @@ class MainWindow:
             font=(_FONT, 12),
             text_color=C_MUTED,
             justify='left',
-            wraplength=820,
+            wraplength=660,
         )
         self._sum_desc_lbl.pack(anchor='w', padx=18, pady=(0, 14))
 
@@ -1669,44 +1750,47 @@ class MainWindow:
 
         btn_row = ctk.CTkFrame(prev_card, fg_color='transparent')
         btn_row.grid(row=0, column=0, sticky='ew', padx=16, pady=(14, 6))
+        btn_row.grid_columnconfigure((0, 1), weight=1)
         ctk.CTkButton(
             btn_row,
             text='🔍 只读预览最近一封（绝不发送）',
             font=(_FONT, 12, 'bold'),
             height=34,
-            fg_color=C_PRIMARY,
-            hover_color=C_PRIMARY_HOVER,
+            fg_color=C_PRIMARY_SOFT,
+            hover_color=C_PRIMARY_SELECTED,
+            text_color=C_PRIMARY,
             command=self._preview_latest_summary,
-        ).pack(side='left')
+        ).grid(row=0, column=0, sticky='ew', padx=(0, 4), pady=(0, 4))
         ctk.CTkButton(
             btn_row,
             text='📥 拉取今日草稿到下午档（仅暂存）',
             font=(_FONT, 12),
             height=34,
-            fg_color='#EFF6FF',
-            hover_color='#DBEAFE',
-            text_color=C_PRIMARY,
+            fg_color=C_NEUTRAL_BTN,
+            hover_color=C_NEUTRAL_HOVER,
+            text_color=C_TEXT,
             command=lambda: self._manual_pull_summary(False),
-        ).pack(side='left', padx=(8, 0))
+        ).grid(row=0, column=1, sticky='ew', padx=(4, 0), pady=(0, 4))
         ctk.CTkButton(
             btn_row,
             text='🚀 立即扫描并发送今日日报',
             font=(_FONT, 12),
             height=34,
-            fg_color=C_SUCCESS,
-            hover_color='#047857',
+            fg_color=C_PRIMARY,
+            hover_color=C_PRIMARY_HOVER,
+            text_color='#FFFFFF',
             command=lambda: self._manual_pull_summary(True),
-        ).pack(side='left', padx=(8, 0))
+        ).grid(row=1, column=0, sticky='ew', padx=(0, 4), pady=(0, 0))
         ctk.CTkButton(
             btn_row,
             text='⚡ 触发工作台日志',
             font=(_FONT, 12),
             height=34,
             fg_color=C_WARN_BG,
-            hover_color='#FDE68A',
-            text_color=C_WARN,
+            hover_color='#F3E1B8',
+            text_color=C_WARN_TEXT,
             command=self._manual_workbench_trigger,
-        ).pack(side='left', padx=(8, 0))
+        ).grid(row=1, column=1, sticky='ew', padx=(4, 0), pady=(0, 0))
 
         self._sum_op_status = ctk.CTkLabel(
             prev_card,
@@ -1732,7 +1816,7 @@ class MainWindow:
         self._sum_preview_box = ctk.CTkTextbox(
             prev_card,
             font=(_FONT, 12),
-            fg_color='#F8FAFC',
+            fg_color=C_SURFACE_ALT,
             border_width=1,
             border_color=C_BORDER,
             corner_radius=8,
@@ -1740,6 +1824,12 @@ class MainWindow:
         self._sum_preview_box.grid(
             row=3, column=0, sticky='nsew', padx=16, pady=(0, 16)
         )
+        self._sum_preview_box.insert(
+            '1.0',
+            '点击「只读预览最近一封」后，这里会显示草稿提取与排版预览。\n\n'
+            '只读，不会发送任何邮件。',
+        )
+        self._sum_preview_box.configure(state='disabled')
 
     def _refresh_summary_page(self) -> None:
         scans = self.daemon.mail.get_today_summary_schedule()
@@ -1796,14 +1886,14 @@ class MainWindow:
         def done(ok: bool, res: object) -> None:
             if not ok:
                 self._sum_op_status.configure(
-                    text=f'预览失败：{res}', text_color=C_DANGER
+                    text=f'预览失败：{res}', text_color=C_DANGER_TEXT
                 )
                 return
             ex = res
             recipient = cfg.summary_to.strip() or cfg.mail_to.strip()
             self._sum_op_status.configure(
                 text=f'✅ 只读预览成功（未发信）：{ex.raw_subject} → {ex.target_subject}',
-                text_color=C_SUCCESS,
+                text_color=C_SUCCESS_TEXT,
             )
             text = (
                 f'原邮件主题：{ex.raw_subject}\n'
@@ -1842,13 +1932,13 @@ class MainWindow:
             if not ok:
                 self._sum_op_status.configure(
                     text=f'❌ 工作台触发失败：{res}',
-                    text_color=C_DANGER,
+                    text_color=C_DANGER_TEXT,
                 )
                 return
             info = res if isinstance(res, dict) else {}
             self._sum_op_status.configure(
                 text=f'✅ {info.get("message") or "工作台日志已触发"}',
-                text_color=C_SUCCESS,
+                text_color=C_SUCCESS_TEXT,
             )
             self._refresh_summary_page()
 
@@ -1874,11 +1964,11 @@ class MainWindow:
             self._refresh_summary_page()
             if not ok:
                 self._sum_op_status.configure(
-                    text=f'操作失败：{res}', text_color=C_DANGER
+                    text=f'操作失败：{res}', text_color=C_DANGER_TEXT
                 )
                 return
             self._sum_op_status.configure(
-                text=str(res), text_color=C_SUCCESS
+                text=str(res), text_color=C_SUCCESS_TEXT
             )
 
         self._run_async(
@@ -1924,12 +2014,14 @@ class MainWindow:
             text_color=C_TEXT,
         ).pack(side='left')
         self._hist_stats_lbl = ctk.CTkLabel(
-            r1,
+            top_inner,
             text='',
-            font=(_FONT, 12),
+            font=(_FONT, 11),
             text_color=C_MUTED,
+            anchor='w',
+            justify='left',
         )
-        self._hist_stats_lbl.pack(side='right')
+        self._hist_stats_lbl.pack(fill='x', pady=(2, 0))
 
         ctk.CTkLabel(
             top_inner,
@@ -1940,7 +2032,9 @@ class MainWindow:
             font=(_FONT, 11),
             text_color=C_MUTED,
             anchor='w',
-        ).pack(fill='x', pady=(2, 6))
+            justify='left',
+            wraplength=640,
+        ).pack(fill='x', pady=(4, 6))
 
         r2 = ctk.CTkFrame(top_inner, fg_color='transparent')
         r2.pack(fill='x')
@@ -1979,11 +2073,12 @@ class MainWindow:
             height=30,
             fg_color=C_PRIMARY,
             hover_color=C_PRIMARY_HOVER,
+            text_color='#FFFFFF',
             command=self._sync_sent_history,
         )
         self._hist_sync_btn.pack(side='right')
 
-        # 第 3 行：快捷范围勾选 + 导出按钮
+        # 第 3 行：快捷范围勾选
         r3 = ctk.CTkFrame(top_inner, fg_color='transparent')
         r3.pack(fill='x', pady=(8, 0))
         ctk.CTkLabel(
@@ -2001,8 +2096,8 @@ class MainWindow:
                 font=(_FONT, 11),
                 height=28,
                 width=72,
-                fg_color='#EFF6FF',
-                hover_color='#DBEAFE',
+                fg_color=C_PRIMARY_SOFT,
+                hover_color=C_PRIMARY_SELECTED,
                 text_color=C_PRIMARY,
                 command=lambda k=rkey: self._select_history_range(k),
             ).pack(side='left', padx=3)
@@ -2018,18 +2113,22 @@ class MainWindow:
             command=self._clear_history_checks,
         ).pack(side='left', padx=(3, 10))
 
+        # 第 4 行：已勾选数量 + 导出
+        r3b = ctk.CTkFrame(top_inner, fg_color='transparent')
+        r3b.pack(fill='x', pady=(6, 0))
         self._hist_checked_lbl = ctk.CTkLabel(
-            r3, text='已勾选 0 天', font=(_FONT, 12, 'bold'), text_color=C_TEXT
+            r3b, text='已勾选 0 天', font=(_FONT, 12, 'bold'), text_color=C_TEXT
         )
         self._hist_checked_lbl.pack(side='left')
 
         ctk.CTkButton(
-            r3,
+            r3b,
             text='📤 导出选中日报 (.md / .txt)',
             font=(_FONT, 12, 'bold'),
             height=30,
-            fg_color=C_SUCCESS,
-            hover_color='#047857',
+            fg_color=C_PRIMARY_SOFT,
+            hover_color=C_PRIMARY_SELECTED,
+            text_color=C_PRIMARY,
             command=self._export_checked_history,
         ).pack(side='right')
 
@@ -2152,7 +2251,7 @@ class MainWindow:
         self._hist_m_body = ctk.CTkTextbox(
             m_card,
             font=(_FONT, 12),
-            fg_color='#F8FAFC',
+            fg_color=C_SURFACE_ALT,
             border_width=1,
             border_color=C_BORDER,
             corner_radius=8,
@@ -2201,7 +2300,7 @@ class MainWindow:
         self._hist_a_body = ctk.CTkTextbox(
             a_card,
             font=(_FONT, 12),
-            fg_color='#F8FAFC',
+            fg_color=C_SURFACE_ALT,
             border_width=1,
             border_color=C_BORDER,
             corner_radius=8,
@@ -2220,7 +2319,7 @@ class MainWindow:
                 if self._history_filtered_items
                 else '未找到匹配的历史日报'
             ),
-            text_color=C_SUCCESS if self._history_filtered_items else C_MUTED,
+            text_color=C_SUCCESS_TEXT if self._history_filtered_items else C_MUTED,
         )
 
     def _manual_refresh_history(self) -> None:
@@ -2228,7 +2327,7 @@ class MainWindow:
         self._refresh_history_page(force=True)
         self._hist_sync_status.configure(
             text=f'🔄 列表已刷新（{self._history_last_refresh_at}）',
-            text_color=C_SUCCESS,
+            text_color=C_SUCCESS_TEXT,
         )
 
     def _maybe_auto_refresh_history(self) -> None:
@@ -2384,8 +2483,8 @@ class MainWindow:
                 anchor='w',
                 height=32,
                 corner_radius=6,
-                fg_color='#DBEAFE' if is_sel else 'transparent',
-                hover_color='#EFF6FF',
+                fg_color=C_PRIMARY_SELECTED if is_sel else 'transparent',
+                hover_color=C_PRIMARY_SOFT,
                 text_color=C_PRIMARY if is_sel else C_TEXT,
                 command=lambda d=d_str: self._select_history_date(d),
             )
@@ -2467,7 +2566,7 @@ class MainWindow:
             return
         self._hist_sync_status.configure(
             text=f'✅ 已导出 {count} 天日报至 {Path(save_path).name}',
-            text_color=C_SUCCESS,
+            text_color=C_SUCCESS_TEXT,
         )
         messagebox.showinfo(
             '导出成功',
@@ -2480,7 +2579,7 @@ class MainWindow:
         for d_str, btn in self._history_date_btns.items():
             is_sel = d_str == date_str
             btn.configure(
-                fg_color='#DBEAFE' if is_sel else 'transparent',
+                fg_color=C_PRIMARY_SELECTED if is_sel else 'transparent',
                 text_color=C_PRIMARY if is_sel else C_TEXT,
                 font=(_FONT, 12, 'bold' if is_sel else 'normal'),
             )
@@ -2553,7 +2652,7 @@ class MainWindow:
         self.root.clipboard_clear()
         self.root.clipboard_append(rec.body)
         self._hist_sync_status.configure(
-            text='📋 已复制正文到剪贴板', text_color=C_SUCCESS
+            text='📋 已复制正文到剪贴板', text_color=C_SUCCESS_TEXT
         )
 
     def _sync_sent_history(self) -> None:
@@ -2569,7 +2668,7 @@ class MainWindow:
             self._hist_sync_btn.configure(state='normal')
             if not ok:
                 self._hist_sync_status.configure(
-                    text=f'同步失败：{res}', text_color=C_DANGER
+                    text=f'同步失败：{res}', text_color=C_DANGER_TEXT
                 )
                 return
             info = res  # type: ignore[assignment]
@@ -2578,7 +2677,7 @@ class MainWindow:
                     f'✅ 同步完成：扫描 {info["scanned"]} 封，'
                     f'识别 {info["matched"]} 篇，新增/更新 {info["saved"]} 篇'
                 ),
-                text_color=C_SUCCESS,
+                text_color=C_SUCCESS_TEXT,
             )
             self._history_page_index = 0
             self._refresh_history_page(force=True)
@@ -2627,8 +2726,9 @@ class MainWindow:
             btns,
             text='⚡ 立即断网',
             height=34,
-            fg_color=C_DANGER,
-            hover_color='#B91C1C',
+            fg_color=C_DANGER_BG,
+            hover_color='#F8D7D7',
+            text_color=C_DANGER_TEXT,
             command=lambda: self._run_async(
                 self.daemon.manual_disable,
                 lambda *_: self._refresh_network_page(),
@@ -2638,8 +2738,9 @@ class MainWindow:
             btns,
             text='🔌 立即开网',
             height=34,
-            fg_color=C_SUCCESS,
-            hover_color='#047857',
+            fg_color=C_SUCCESS_BG,
+            hover_color='#D9EEE3',
+            text_color=C_SUCCESS_TEXT,
             command=lambda: self._run_async(
                 self.daemon.manual_enable,
                 lambda *_: self._refresh_network_page(),
@@ -2674,8 +2775,8 @@ class MainWindow:
             text='⏸ 暂停今日断网',
             height=34,
             fg_color=C_WARN_BG,
-            hover_color='#FEF3C7',
-            text_color=C_WARN,
+            hover_color='#F3E1B8',
+            text_color=C_WARN_TEXT,
             command=lambda: (
                 self.daemon.toggle_pause_today(),
                 self._refresh_network_page(),
@@ -2717,7 +2818,9 @@ class MainWindow:
             text='设为单次断网',
             width=110,
             height=30,
-            fg_color=C_PRIMARY,
+            fg_color=C_PRIMARY_SOFT,
+            hover_color=C_PRIMARY_SELECTED,
+            text_color=C_PRIMARY,
             command=lambda: self._apply_oneoff('disable'),
         ).grid(row=0, column=3, padx=8)
 
@@ -2735,7 +2838,9 @@ class MainWindow:
             text='设为单次开网',
             width=110,
             height=30,
-            fg_color=C_SUCCESS,
+            fg_color=C_NEUTRAL_BTN,
+            hover_color=C_NEUTRAL_HOVER,
+            text_color=C_TEXT,
             command=lambda: self._apply_oneoff('enable'),
         ).grid(row=1, column=3, padx=8)
 
@@ -2828,7 +2933,7 @@ class MainWindow:
             is_up = status.lower() == 'up'
             row = ctk.CTkFrame(
                 self._net_adapters_box,
-                fg_color='#F8FAFC',
+                fg_color=C_SURFACE_ALT,
                 corner_radius=8,
                 border_width=1,
                 border_color=C_BORDER,
@@ -2839,7 +2944,7 @@ class MainWindow:
                 text='已连接' if is_up else status,
                 font=(_FONT, 11, 'bold'),
                 fg_color=C_SUCCESS_BG if is_up else C_DANGER_BG,
-                text_color=C_SUCCESS if is_up else C_DANGER,
+                text_color=C_SUCCESS_TEXT if is_up else C_DANGER,
                 corner_radius=6,
                 width=64,
                 height=24,
@@ -2895,7 +3000,9 @@ class MainWindow:
             text='刷新',
             width=64,
             height=30,
-            fg_color=C_PRIMARY,
+            fg_color=C_NEUTRAL_BTN,
+            hover_color=C_NEUTRAL_HOVER,
+            text_color=C_TEXT,
             command=self._refresh_logs_page,
         ).pack(side='left')
         ctk.CTkButton(
@@ -2918,8 +3025,8 @@ class MainWindow:
         self._logs_text = ctk.CTkTextbox(
             box_card,
             font=(_MONO, 11),
-            fg_color='#F8FAFC',
-            text_color='#1E293B',
+            fg_color=C_SURFACE_ALT,
+            text_color=C_TEXT,
         )
         self._logs_text.grid(
             row=0, column=0, sticky='nsew', padx=12, pady=12
@@ -2970,11 +3077,15 @@ class MainWindow:
             self._content_host, fg_color=C_CANVAS, corner_radius=0
         )
         page.grid_columnconfigure(0, weight=1)
+        page.grid_columnconfigure(1, weight=0, minsize=220)
         page.grid_rowconfigure(1, weight=1)
         self._pages['settings'] = page
 
         hdr = ctk.CTkFrame(page, fg_color='transparent')
-        hdr.grid(row=0, column=0, sticky='ew', padx=22, pady=(16, 8))
+        hdr.grid(
+            row=0, column=0, columnspan=2, sticky='ew',
+            padx=22, pady=(16, 8),
+        )
         ctk.CTkLabel(
             hdr,
             text='⚙️ 系统设置',
@@ -2998,11 +3109,55 @@ class MainWindow:
             border_color=C_BORDER,
         )
         self._set_tabs.grid(
-            row=1, column=0, sticky='nsew', padx=22, pady=(0, 18)
+            row=1, column=0, sticky='nsew', padx=(22, 10), pady=(0, 18)
         )
         t_net = self._set_tabs.add('  网络定时与开机自启  ')
         t_mail = self._set_tabs.add('  邮箱账号与收件人  ')
         t_rule = self._set_tabs.add('  日报扫描与提醒规则  ')
+
+        help_card = _make_card(page)
+        help_card.grid(
+            row=1, column=1, sticky='nsew',
+            padx=(0, 22), pady=(0, 18),
+        )
+        ctk.CTkLabel(
+            help_card,
+            text='配置提示',
+            font=(_FONT, 13, 'bold'),
+            text_color=C_TEXT,
+        ).pack(anchor='w', padx=16, pady=(16, 8))
+
+        def _help_item(title: str, body: str) -> None:
+            ctk.CTkLabel(
+                help_card,
+                text=title,
+                font=(_FONT, 11, 'bold'),
+                text_color=C_TEXT_SECONDARY,
+                anchor='w',
+            ).pack(fill='x', padx=16, pady=(8, 0))
+            ctk.CTkLabel(
+                help_card,
+                text=body,
+                font=(_FONT, 11),
+                text_color=C_MUTED,
+                justify='left',
+                wraplength=170,
+                anchor='w',
+            ).pack(fill='x', padx=16, pady=(2, 0))
+
+        _help_item('联网窗口', '开网后 5 分钟 ~ 断网时间')
+        _help_item('工作台触发', '首次扫描前 2 分钟')
+        _help_item('数据保护', 'DPAPI 加密 + 运行目录 ACL')
+        _help_item('保存校验', '时间冲突、证书指纹与安全模式会在保存前检查')
+        ctk.CTkLabel(
+            help_card,
+            text='修改后请点击对应页面的保存按钮。',
+            font=(_FONT, 11),
+            text_color=C_MUTED,
+            justify='left',
+            wraplength=170,
+            anchor='w',
+        ).pack(fill='x', padx=16, pady=(16, 16))
 
         # --- Tab 1: 网络与系统 ---
         net_scroll = ctk.CTkScrollableFrame(t_net, fg_color='transparent')
@@ -3101,6 +3256,8 @@ class MainWindow:
             font=(_FONT, 12, 'bold'),
             height=36,
             fg_color=C_PRIMARY,
+            hover_color=C_PRIMARY_HOVER,
+            text_color='#FFFFFF',
             command=self._save_network_settings,
         ).pack(side='left')
         ctk.CTkButton(
@@ -3185,7 +3342,7 @@ class MainWindow:
             7,
             '汇报收件人：',
             self._m_to,
-            520,
+            360,
             hint='早报/晚报默认收件人（多个用英文逗号分隔）',
         )
 
@@ -3197,6 +3354,8 @@ class MainWindow:
             font=(_FONT, 12, 'bold'),
             height=36,
             fg_color=C_PRIMARY,
+            hover_color=C_PRIMARY_HOVER,
+            text_color='#FFFFFF',
             command=self._save_mail_settings,
         ).pack(side='left')
         ctk.CTkButton(
@@ -3205,8 +3364,8 @@ class MainWindow:
             font=(_FONT, 12),
             height=36,
             fg_color=C_SUCCESS_BG,
-            hover_color='#D1FAE5',
-            text_color=C_SUCCESS,
+            hover_color='#D9EEE3',
+            text_color=C_SUCCESS_TEXT,
             command=self._test_smtp_safe,
         ).pack(side='left', padx=8)
         ctk.CTkButton(
@@ -3347,7 +3506,7 @@ class MainWindow:
             19,
             '证书 SHA-256：',
             self._r_wb_pin,
-            420,
+            320,
             hint='内网自签证书必填；可点下方「获取当前证书指纹」自动填入',
         )
         _row_entry(
@@ -3366,9 +3525,9 @@ class MainWindow:
             text='🔐 获取当前证书指纹',
             font=(_FONT, 12),
             height=32,
-            fg_color=C_SUCCESS_BG,
-            hover_color='#D1FAE5',
-            text_color=C_SUCCESS,
+            fg_color=C_PRIMARY_SOFT,
+            hover_color=C_PRIMARY_SELECTED,
+            text_color=C_PRIMARY,
             command=self._fetch_workbench_pin,
         ).pack(side='left', padx=(0, 8))
         ctk.CTkButton(
@@ -3377,8 +3536,8 @@ class MainWindow:
             font=(_FONT, 12),
             height=32,
             fg_color=C_WARN_BG,
-            hover_color='#FDE68A',
-            text_color=C_WARN,
+            hover_color='#F3E1B8',
+            text_color=C_WARN_TEXT,
             command=self._test_workbench_trigger,
         ).pack(side='left')
         self._r_wb_status = ctk.CTkLabel(
@@ -3386,7 +3545,7 @@ class MainWindow:
             text='',
             font=(_FONT, 11),
             text_color=C_MUTED,
-            wraplength=520,
+            wraplength=420,
             justify='left',
         )
         self._r_wb_status.pack(side='left', padx=10)
@@ -3397,6 +3556,8 @@ class MainWindow:
             font=(_FONT, 12, 'bold'),
             height=36,
             fg_color=C_PRIMARY,
+            hover_color=C_PRIMARY_HOVER,
+            text_color='#FFFFFF',
             command=self._save_mail_settings,
         ).grid(row=22, column=0, columnspan=2, sticky='w', pady=(14, 6))
 
@@ -3720,13 +3881,13 @@ class MainWindow:
         def done(ok: bool, res: object) -> None:
             if not ok:
                 self._r_wb_status.configure(
-                    text=f'❌ {res}', text_color=C_DANGER
+                    text=f'❌ {res}', text_color=C_DANGER_TEXT
                 )
                 return
             self._r_wb_pin.set(str(res))
             self._r_wb_status.configure(
                 text='✅ 已获取证书指纹，请核对后保存设置',
-                text_color=C_SUCCESS,
+                text_color=C_SUCCESS_TEXT,
             )
 
         self._run_async(
@@ -3755,13 +3916,13 @@ class MainWindow:
         def done(ok: bool, res: object) -> None:
             if not ok:
                 self._r_wb_status.configure(
-                    text=f'❌ 触发失败：{res}', text_color=C_DANGER
+                    text=f'❌ 触发失败：{res}', text_color=C_DANGER_TEXT
                 )
                 return
             info = res if isinstance(res, dict) else {}
             self._r_wb_status.configure(
                 text=f'✅ {info.get("message") or "已触发"}',
-                text_color=C_SUCCESS,
+                text_color=C_SUCCESS_TEXT,
             )
 
         self._run_async(
