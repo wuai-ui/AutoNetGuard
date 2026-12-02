@@ -69,23 +69,23 @@ C_PRIMARY_HOVER = '#2747AD'
 C_PRIMARY_SOFT = '#E8EDFF'
 C_PRIMARY_SELECTED = '#D9E2FF'
 C_SUCCESS = '#276749'
-C_SUCCESS_TEXT = '#1F6F4A'
-C_SUCCESS_BG = '#EAF6EF'
-C_WARN = '#A15C12'
-C_WARN_TEXT = '#8A5610'
-C_WARN_BG = '#FBF1DC'
+C_SUCCESS_TEXT = '#1B6644'
+C_SUCCESS_BG = '#E3F1E9'
+C_WARN = '#9C4221'
+C_WARN_TEXT = '#9C4221'
+C_WARN_BG = '#F8ECE6'
 C_DANGER = '#B42318'
 C_DANGER_TEXT = '#B42318'
-C_DANGER_BG = '#FCE7E7'
-C_NEUTRAL_BTN = '#E9EDF3'
-C_NEUTRAL_HOVER = '#DDE3EB'
+C_DANGER_BG = '#FCECEB'
+C_NEUTRAL_BTN = '#E4E8EF'
+C_NEUTRAL_HOVER = '#D6DCE5'
 C_SECONDARY_BG = '#FFFFFF'
 C_SECONDARY_HOVER = '#F3F5F9'
 C_SECONDARY_BORDER = '#D5DBE5'
 C_PRIMARY_BORDER = '#C9D4F5'
-C_SUCCESS_BORDER = '#C6DED1'
-C_WARN_BORDER = '#E6D2A5'
-C_DANGER_BORDER = '#EFC7C7'
+C_SUCCESS_BORDER = '#BFD8C9'
+C_WARN_BORDER = '#E7CBBD'
+C_DANGER_BORDER = '#F0CDCB'
 
 
 def _btn_style(kind: str) -> dict:
@@ -833,7 +833,7 @@ class MainWindow:
                     height=24,
                     font=(_FONT, 11),
                     fg_color='transparent',
-                    hover_color='#F3D6D6' if is_danger else '#F3E1B8',
+                    hover_color=C_SECONDARY_HOVER,
                     text_color=fg_text,
                     command=lambda p=a['action_page']: self.show(p),
                 ).pack(side='right', padx=8, pady=5)
@@ -1820,7 +1820,7 @@ class MainWindow:
             text='⚡ 触发工作台日志',
             font=(_FONT, 12),
             height=34,
-            **_btn_style('warn_outline'),
+            **_btn_style('primary_outline'),
             command=self._manual_workbench_trigger,
         ).grid(row=1, column=1, sticky='ew', padx=(4, 0), pady=(0, 0))
 
