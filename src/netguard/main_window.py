@@ -195,9 +195,14 @@ class MainWindow:
         self._nav_indicators: dict[str, ctk.CTkFrame] = {}
         self._pages: dict[str, ctk.CTkFrame] = {}
         self._last_dashboard_sig: tuple = ()
+        self._resizing = False
+        self._resize_after: Optional[str] = None
 
         self._setup_root()
         self._build_layout()
+        self.root.bind(
+            '<Configure>', self._on_root_configure, add='+'
+        )
         self.switch_page('dashboard')
 
     def _setup_root(self) -> None:
@@ -247,6 +252,21 @@ class MainWindow:
 
     def is_visible(self) -> bool:
         return self._visible
+
+    def _on_root_configure(self, event) -> None:
+        if event.widget is not self.root:
+            return
+        self._resizing = True
+        if self._resize_after is not None:
+            try:
+                self.root.after_cancel(self._resize_after)
+            except Exception:
+                pass
+        self._resize_after = self.root.after(180, self._finish_resize)
+
+    def _finish_resize(self) -> None:
+        self._resizing = False
+        self._resize_after = None
 
     # ================= 框架与侧边栏 =================
     def _build_layout(self) -> None:
@@ -441,8 +461,8 @@ class MainWindow:
             self._load_settings_into_form()
 
     def periodic_tick(self) -> None:
-        """每 2 秒执行一次轻量级增量刷新（窗口隐藏时 0 开销）。"""
-        if not self._visible:
+        """每 2 秒执行一次轻量级增量刷新（隐藏/拖拽缩放时 0 开销）。"""
+        if not self._visible or self._resizing:
             return
         self._update_sidebar_indicator()
         if self.current_page == 'dashboard':
@@ -2993,53 +3013,67 @@ class MainWindow:
 
         top = _make_card(page)
         top.grid(row=0, column=0, sticky='ew', padx=22, pady=(16, 10))
-        bar = ctk.CTkFrame(top, fg_color='transparent')
-        bar.pack(fill='x', padx=14, pady=10)
+        top_inner = ctk.CTkFrame(top, fg_color='transparent')
+        top_inner.pack(fill='x', padx=14, pady=10)
+
+        row1 = ctk.CTkFrame(top_inner, fg_color='transparent')
+        row1.pack(fill='x')
         ctk.CTkLabel(
-            bar,
+            row1,
             text='📋 运行日志',
             font=(_FONT, 16, 'bold'),
             text_color=C_TEXT,
-        ).pack(side='left', padx=(0, 12))
-
-        self._log_filter_var = tk.StringVar(value='全部')
-        ctk.CTkSegmentedButton(
-            bar,
-            values=['全部', '仅邮件与日报', '仅异常与拦截'],
-            variable=self._log_filter_var,
-            command=lambda *_: self._refresh_logs_page(),
-        ).pack(side='left')
-
-        self._log_search_var = tk.StringVar(value='')
-        search_entry = ctk.CTkEntry(
-            bar,
-            textvariable=self._log_search_var,
-            placeholder_text='搜索关键字…',
-            width=180,
-            height=30,
-        )
-        search_entry.pack(side='left', padx=10)
-        search_entry.bind('<Return>', lambda *_: self._refresh_logs_page())
-
-        ctk.CTkButton(
-            bar,
-            text='刷新',
-            width=64,
-            height=30,
-            fg_color=C_NEUTRAL_BTN,
-            hover_color=C_NEUTRAL_HOVER,
-            text_color=C_TEXT,
-            command=self._refresh_logs_page,
         ).pack(side='left')
         ctk.CTkButton(
-            bar,
+            row1,
             text='用记事本打开',
             width=102,
             height=30,
-            fg_color=C_NEUTRAL_BTN,
-            hover_color=C_NEUTRAL_HOVER,
-            text_color=C_TEXT,
+            **_btn_style('secondary'),
             command=lambda: open_path(LOG_FILE),
+        ).pack(side='right')
+
+        row2 = ctk.CTkFrame(top_inner, fg_color='transparent')
+        row2.pack(fill='x', pady=(8, 0))
+        self._log_filter_var = tk.StringVar(value='全部')
+        self._log_filter_buttons: dict[str, ctk.CTkButton] = {}
+        for label, width in (
+            ('全部', 62),
+            ('仅邮件与日报', 112),
+            ('仅异常与拦截', 112),
+        ):
+            btn = ctk.CTkButton(
+                row2,
+                text=label,
+                width=width,
+                height=30,
+                font=(_FONT, 12),
+                command=lambda v=label: self._set_log_filter(v),
+            )
+            btn.pack(side='left', padx=(0, 4))
+            self._log_filter_buttons[label] = btn
+        self._update_log_filter_buttons()
+
+        self._log_search_var = tk.StringVar(value='')
+        search_entry = ctk.CTkEntry(
+            row2,
+            textvariable=self._log_search_var,
+            placeholder_text='搜索关键字…',
+            placeholder_text_color=C_MUTED,
+            text_color=C_TEXT,
+            width=180,
+            height=30,
+        )
+        search_entry.pack(side='right', padx=(8, 6))
+        search_entry.bind('<Return>', lambda *_: self._refresh_logs_page())
+
+        ctk.CTkButton(
+            row2,
+            text='刷新',
+            width=64,
+            height=30,
+            **_btn_style('secondary'),
+            command=self._refresh_logs_page,
         ).pack(side='right')
 
         box_card = _make_card(page)
@@ -3058,6 +3092,18 @@ class MainWindow:
             row=0, column=0, sticky='nsew', padx=12, pady=12
         )
 
+    def _set_log_filter(self, value: str) -> None:
+        self._log_filter_var.set(value)
+        self._update_log_filter_buttons()
+        self._refresh_logs_page()
+
+    def _update_log_filter_buttons(self) -> None:
+        active = self._log_filter_var.get()
+        for label, btn in self._log_filter_buttons.items():
+            btn.configure(
+                **_btn_style('primary' if label == active else 'secondary')
+            )
+
     def _read_log_tail(self, limit: int = 200) -> list[str]:
         if not LOG_FILE.exists():
             return ['（暂无日志记录）']
@@ -3070,7 +3116,7 @@ class MainWindow:
             return [f'读取日志失败: {exc}']
 
     def _refresh_logs_page(self) -> None:
-        lines = self._read_log_tail(400)
+        lines = self._read_log_tail(250)
         mode = self._log_filter_var.get()
         kw = self._log_search_var.get().strip().lower()
         filtered = []
@@ -3128,9 +3174,13 @@ class MainWindow:
         self._set_tabs = ctk.CTkTabview(
             page,
             fg_color=C_CARD,
-            segmented_button_selected_color=C_PRIMARY,
-            segmented_button_selected_hover_color=C_PRIMARY_HOVER,
-            corner_radius=12,
+            segmented_button_fg_color=C_CARD,
+            segmented_button_selected_color=C_PRIMARY_SOFT,
+            segmented_button_selected_hover_color=C_PRIMARY_SELECTED,
+            segmented_button_unselected_color=C_CARD,
+            segmented_button_unselected_hover_color=C_NEUTRAL_BTN,
+            text_color=C_TEXT,
+            corner_radius=10,
             border_width=1,
             border_color=C_BORDER,
         )

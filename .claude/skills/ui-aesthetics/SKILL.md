@@ -139,6 +139,13 @@ description: Review and improve desktop UI aesthetics for CustomTkinter applicat
 - 修改颜色/字体后必须跑 `tests/smoke_main_window.py`，并截图检查 980×640 与 1120×740 两档。
 </mandatory>
 
+### 4.1 缩放与性能
+
+- 根窗口 `<Configure>` 做 180ms 去抖；拖拽缩放期间暂停 2 秒周期刷新与列表重绘。
+- 大文本控件限制行数（日志建议 ≤250 行），避免缩放时全量重排。
+- 列表分页/缓存，不要每次进入页面或每次 tick 全量重建控件。
+- CustomTkinter 的圆角控件缩放重绘是框架成本；应用层能做的是“少刷新、少重排”，不要试图用动画掩盖。
+
 ## 5. 审查清单
 
 逐页检查：
