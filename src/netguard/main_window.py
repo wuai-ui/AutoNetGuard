@@ -275,14 +275,14 @@ class MainWindow:
         ctk.CTkLabel(
             brand,
             text=f'v{__version__} · 智能守护与汇报',
-            font=(_FONT, 11),
+            font=(_FONT, 12),
             text_color='#8A94A6',
         ).pack(anchor='w', pady=(2, 0))
 
         ctk.CTkLabel(
             sidebar,
             text='工作区',
-            font=(_FONT, 10, 'bold'),
+            font=(_FONT, 11, 'bold'),
             text_color='#6B7688',
             anchor='w',
         ).grid(row=1, column=0, sticky='ew', padx=20, pady=(2, 2))
@@ -368,7 +368,7 @@ class MainWindow:
         self._sidebar_status_lbl = ctk.CTkLabel(
             sidebar,
             text='● 检测网络中…',
-            font=(_FONT, 11),
+            font=(_FONT, 12),
             text_color='#8A94A6',
             anchor='w',
         )
@@ -514,14 +514,14 @@ class MainWindow:
         ctk.CTkLabel(
             head,
             text='总览工作台',
-            font=(_FONT, 22, 'bold'),
+            font=(_FONT, 24, 'bold'),
             text_color=C_TEXT,
         ).pack(side='left')
 
         self._dash_net_badge = ctk.CTkLabel(
             head,
             text='检测中…',
-            font=(_FONT, 12, 'bold'),
+            font=(_FONT, 13, 'bold'),
             corner_radius=14,
             fg_color=C_SUCCESS_BG,
             text_color=C_SUCCESS_TEXT,
@@ -536,7 +536,7 @@ class MainWindow:
         ctk.CTkButton(
             actions,
             text='⚡ 立即断网',
-            font=(_FONT, 12),
+            font=(_FONT, 13),
             height=32,
             width=96,
             **_btn_style('danger_outline'),
@@ -548,7 +548,7 @@ class MainWindow:
         ctk.CTkButton(
             actions,
             text='🔌 立即开网',
-            font=(_FONT, 12),
+            font=(_FONT, 13),
             height=32,
             width=96,
             **_btn_style('success_outline'),
@@ -560,7 +560,7 @@ class MainWindow:
         ctk.CTkButton(
             actions,
             text='⏰ 推迟 30 分钟',
-            font=(_FONT, 12),
+            font=(_FONT, 13),
             height=32,
             width=112,
             **_btn_style('secondary'),
@@ -570,7 +570,7 @@ class MainWindow:
             ),
         ).pack(side='left', padx=4)
 
-        # 三列 KPI 卡片：小标题 + 大状态 + 说明 + 文字链接
+        # 三列 KPI 卡片：小标题 + 大状态 + 说明 + 文字链接（链接统一底对齐）
         def _build_kpi(column: int, title: str, link_text: str, link_command):
             card = _make_card(page)
             card.grid(
@@ -583,40 +583,50 @@ class MainWindow:
                 ),
                 pady=8,
             )
+            card.grid_columnconfigure(0, weight=1)
+            card.grid_rowconfigure(2, weight=1, minsize=56)
             ctk.CTkLabel(
                 card,
                 text=title,
-                font=(_FONT, 11),
+                font=(_FONT, 13),
                 text_color=C_MUTED,
-            ).pack(anchor='w', padx=18, pady=(16, 2))
+                anchor='w',
+            ).grid(
+                row=0, column=0, sticky='w', padx=18, pady=(16, 2)
+            )
             value = ctk.CTkLabel(
                 card,
                 text='—',
                 font=(_FONT, 24, 'bold'),
                 text_color=C_TEXT,
+                anchor='w',
             )
-            value.pack(anchor='w', padx=18)
+            value.grid(row=1, column=0, sticky='w', padx=18)
             detail = ctk.CTkLabel(
                 card,
                 text='',
-                font=(_FONT, 11),
+                font=(_FONT, 13),
                 text_color=C_TEXT_SECONDARY,
                 justify='left',
-                anchor='w',
-                wraplength=190,
+                anchor='nw',
+                wraplength=200,
             )
-            detail.pack(anchor='w', padx=16, pady=(4, 10))
+            detail.grid(
+                row=2, column=0, sticky='nw', padx=18, pady=(4, 8)
+            )
             ctk.CTkButton(
                 card,
                 text=link_text,
-                font=(_FONT, 11),
-                height=26,
-                width=110,
+                font=(_FONT, 13),
+                height=28,
+                width=112,
                 fg_color='transparent',
                 hover_color=C_PRIMARY_SOFT,
                 text_color=C_PRIMARY,
                 command=link_command,
-            ).pack(anchor='w', padx=14, pady=(0, 12))
+            ).grid(
+                row=3, column=0, sticky='w', padx=14, pady=(0, 12)
+            )
             return value, detail
 
         self._dash_net_value, self._dash_net_plan = _build_kpi(
@@ -641,7 +651,7 @@ class MainWindow:
         ctk.CTkLabel(
             c4,
             text='🔔 待处理重要提醒',
-            font=(_FONT, 14, 'bold'),
+            font=(_FONT, 15, 'bold'),
             text_color=C_TEXT,
         ).pack(anchor='w', padx=18, pady=(14, 4))
         self._dash_alerts_box = ctk.CTkFrame(c4, fg_color='transparent')
@@ -660,13 +670,13 @@ class MainWindow:
         ctk.CTkLabel(
             log_head,
             text='📋 最近运行动态',
-            font=(_FONT, 14, 'bold'),
+            font=(_FONT, 15, 'bold'),
             text_color=C_TEXT,
         ).pack(side='left')
         ctk.CTkButton(
             log_head,
             text='查看完整日志 →',
-            font=(_FONT, 11),
+            font=(_FONT, 12),
             height=26,
             width=100,
             fg_color=C_NEUTRAL_BTN,
@@ -677,7 +687,7 @@ class MainWindow:
         self._dash_log_box = ctk.CTkTextbox(
             log_card,
             height=140,
-            font=(_MONO, 11),
+            font=(_MONO, 12),
             fg_color=C_SURFACE_ALT,
             text_color=C_TEXT_SECONDARY,
             border_width=1,
@@ -803,7 +813,7 @@ class MainWindow:
             ctk.CTkLabel(
                 self._dash_alerts_box,
                 text='✅ 一切正常，当前无待处理告警。',
-                font=(_FONT, 12),
+                font=(_FONT, 13),
                 text_color=C_SUCCESS_TEXT,
             ).pack(anchor='w', pady=6)
         else:
@@ -823,7 +833,7 @@ class MainWindow:
                 ctk.CTkLabel(
                     row,
                     text=f'⚠️ {a["title"]}',
-                    font=(_FONT, 12, 'bold'),
+                    font=(_FONT, 13, 'bold'),
                     text_color=fg_text,
                 ).pack(side='left', padx=10, pady=6)
                 ctk.CTkButton(
@@ -831,7 +841,7 @@ class MainWindow:
                     text='处理',
                     width=52,
                     height=24,
-                    font=(_FONT, 11),
+                    font=(_FONT, 12),
                     fg_color='transparent',
                     hover_color=C_SECONDARY_HOVER,
                     text_color=fg_text,
@@ -866,20 +876,20 @@ class MainWindow:
         ctk.CTkLabel(
             row1,
             text='📅 定时计划（提前写早报 / 晚报）',
-            font=(_FONT, 17, 'bold'),
+            font=(_FONT, 18, 'bold'),
             text_color=C_TEXT,
         ).pack(side='left')
         ctk.CTkLabel(
             row1,
             text='优先级最高：若已填写当日晚报，傍晚自动扫描将自动跳过',
-            font=(_FONT, 11),
+            font=(_FONT, 12),
             text_color=C_PRIMARY,
         ).pack(side='right')
 
         self._sched_stock_lbl = ctk.CTkLabel(
             top_inner,
             text='',
-            font=(_FONT, 11),
+            font=(_FONT, 12),
             text_color=C_MUTED,
             anchor='w',
             justify='left',
@@ -898,7 +908,7 @@ class MainWindow:
         ctk.CTkCheckBox(
             row2,
             text='仅看工作日',
-            font=(_FONT, 12),
+            font=(_FONT, 13),
             variable=self._sched_hide_off_var,
             command=self._refresh_schedule_list,
             width=95,
@@ -907,7 +917,7 @@ class MainWindow:
         ctk.CTkCheckBox(
             row2,
             text='近 7 天历史',
-            font=(_FONT, 12),
+            font=(_FONT, 13),
             variable=self._sched_history_var,
             command=self._refresh_schedule_list,
             width=95,
@@ -916,7 +926,7 @@ class MainWindow:
         ctk.CTkButton(
             row2,
             text='刷新',
-            font=(_FONT, 12),
+            font=(_FONT, 13),
             height=30,
             width=64,
             fg_color=C_NEUTRAL_BTN,
@@ -927,7 +937,7 @@ class MainWindow:
         ctk.CTkButton(
             row2,
             text='＋ 自定义定时',
-            font=(_FONT, 12, 'bold'),
+            font=(_FONT, 13, 'bold'),
             height=30,
             width=112,
             fg_color=C_PRIMARY,
@@ -938,7 +948,7 @@ class MainWindow:
         ctk.CTkButton(
             row2,
             text='定位下个工作日早报',
-            font=(_FONT, 12),
+            font=(_FONT, 13),
             height=30,
             width=140,
             fg_color=C_PRIMARY_SOFT,
@@ -959,7 +969,7 @@ class MainWindow:
         ctk.CTkLabel(
             left_card,
             text='未来排期列表（点击日期展开 / 点击时段编辑）',
-            font=(_FONT, 12, 'bold'),
+            font=(_FONT, 13, 'bold'),
             text_color=C_MUTED,
         ).grid(row=0, column=0, sticky='w', padx=14, pady=(12, 6))
 
@@ -990,7 +1000,7 @@ class MainWindow:
         self._ed_status_lbl = ctk.CTkLabel(
             ed_head,
             text='',
-            font=(_FONT, 12),
+            font=(_FONT, 13),
             text_color=C_MUTED,
         )
         self._ed_status_lbl.pack(side='right')
@@ -1000,11 +1010,11 @@ class MainWindow:
         r1.grid(row=1, column=0, sticky='ew', padx=18, pady=4)
         r1.grid_columnconfigure(1, weight=1)
         ctk.CTkLabel(
-            r1, text='收件人：', font=(_FONT, 12), width=62, anchor='w'
+            r1, text='收件人：', font=(_FONT, 13), width=62, anchor='w'
         ).grid(row=0, column=0, sticky='w')
         self._ed_to_var = tk.StringVar(value='')
         self._ed_to_entry = ctk.CTkEntry(
-            r1, textvariable=self._ed_to_var, font=(_FONT, 12), height=34
+            r1, textvariable=self._ed_to_var, font=(_FONT, 13), height=34
         )
         self._ed_to_entry.grid(row=0, column=1, sticky='ew')
 
@@ -1013,20 +1023,20 @@ class MainWindow:
         r2.grid(row=2, column=0, sticky='ew', padx=18, pady=4)
         r2.grid_columnconfigure(1, weight=1)
         ctk.CTkLabel(
-            r2, text='主　题：', font=(_FONT, 12), width=62, anchor='w'
+            r2, text='主　题：', font=(_FONT, 13), width=62, anchor='w'
         ).grid(row=0, column=0, sticky='w')
         self._ed_subject_var = tk.StringVar(value='')
         self._ed_subject_entry = ctk.CTkEntry(
             r2,
             textvariable=self._ed_subject_var,
-            font=(_FONT, 12),
+            font=(_FONT, 13),
             height=34,
         )
         self._ed_subject_entry.grid(row=0, column=1, sticky='ew')
         self._ed_fill_subj_btn = ctk.CTkButton(
             r2,
             text='填入默认主题',
-            font=(_FONT, 11),
+            font=(_FONT, 12),
             width=96,
             height=34,
             fg_color=C_NEUTRAL_BTN,
@@ -1041,13 +1051,13 @@ class MainWindow:
         ctk.CTkLabel(
             body_hdr,
             text='邮件正文（纯文本，保留原有缩进与换行）：',
-            font=(_FONT, 12),
+            font=(_FONT, 13),
             text_color=C_MUTED,
         ).pack(side='left')
         ctk.CTkLabel(
             body_hdr,
-            text='🔒 每日仅发 1 次',
-            font=(_FONT, 11),
+            text='🔒 每日1次',
+            font=(_FONT, 12),
             text_color=C_MUTED,
         ).pack(side='right')
 
@@ -1070,7 +1080,7 @@ class MainWindow:
         self._ed_save_btn = ctk.CTkButton(
             bar,
             text='💾 保存计划',
-            font=(_FONT, 12, 'bold'),
+            font=(_FONT, 13, 'bold'),
             height=36,
             **_btn_style('primary'),
             command=self._save_schedule_slot,
@@ -1081,7 +1091,7 @@ class MainWindow:
         self._ed_send_btn = ctk.CTkButton(
             bar,
             text='🚀 立即发送',
-            font=(_FONT, 12),
+            font=(_FONT, 13),
             height=36,
             **_btn_style('success_outline'),
             command=self._send_schedule_slot_now,
@@ -1092,7 +1102,7 @@ class MainWindow:
         self._ed_clear_btn = ctk.CTkButton(
             bar,
             text='清空内容',
-            font=(_FONT, 12),
+            font=(_FONT, 13),
             height=36,
             **_btn_style('secondary'),
             command=self._clear_schedule_slot,
@@ -1103,7 +1113,7 @@ class MainWindow:
         self._ed_delete_btn = ctk.CTkButton(
             bar,
             text='删除自定义',
-            font=(_FONT, 12),
+            font=(_FONT, 13),
             height=36,
             **_btn_style('danger_outline'),
             command=self._delete_custom_slot,
@@ -1310,7 +1320,7 @@ class MainWindow:
             hdr_btn = ctk.CTkButton(
                 self._sched_scroll,
                 text=f'{arrow}  {_date_label(d_str)}{day_tag} {badge_str}',
-                font=(_FONT, 12, 'bold'),
+                font=(_FONT, 13, 'bold'),
                 anchor='w',
                 height=32,
                 corner_radius=6,
@@ -1342,7 +1352,7 @@ class MainWindow:
                 btn = ctk.CTkButton(
                     self._sched_scroll,
                     text=f'  {slot_display} {entry["time"]}  ·  {st_text}',
-                    font=(_FONT, 12),
+                    font=(_FONT, 13),
                     anchor='w',
                     height=32,
                     corner_radius=6,
@@ -1644,19 +1654,19 @@ class MainWindow:
             value=self.daemon.mail.snapshot_config().mail_to
         )
 
-        ctk.CTkLabel(frame, text='日期 (YYYY-MM-DD)：', font=(_FONT, 12)).pack(
+        ctk.CTkLabel(frame, text='日期 (YYYY-MM-DD)：', font=(_FONT, 13)).pack(
             anchor='w'
         )
         ctk.CTkEntry(frame, textvariable=d_var, height=34).pack(
             fill='x', pady=(2, 8)
         )
-        ctk.CTkLabel(frame, text='时间 (HH:MM)：', font=(_FONT, 12)).pack(
+        ctk.CTkLabel(frame, text='时间 (HH:MM)：', font=(_FONT, 13)).pack(
             anchor='w'
         )
         ctk.CTkEntry(frame, textvariable=t_var, height=34).pack(
             fill='x', pady=(2, 8)
         )
-        ctk.CTkLabel(frame, text='收件人：', font=(_FONT, 12)).pack(
+        ctk.CTkLabel(frame, text='收件人：', font=(_FONT, 13)).pack(
             anchor='w'
         )
         ctk.CTkEntry(frame, textvariable=to_var, height=34).pack(
@@ -1725,7 +1735,7 @@ class MainWindow:
         ctk.CTkLabel(
             top,
             text='📨 晚报自动扫描（傍晚 3 次精准扫描公司草稿）',
-            font=(_FONT, 17, 'bold'),
+            font=(_FONT, 18, 'bold'),
             text_color=C_TEXT,
         ).pack(anchor='w', padx=18, pady=(14, 4))
         self._sum_desc_lbl = ctk.CTkLabel(
@@ -1735,7 +1745,7 @@ class MainWindow:
                 '自动扫描全部跳过、绝不覆盖；仅未手写时才在傍晚 3 个时间点各扫 1 次；'
                 '每日晚报写死仅发 1 次；3 次未扫到则右下角常驻提醒直到手动关闭。'
             ),
-            font=(_FONT, 12),
+            font=(_FONT, 13),
             text_color=C_MUTED,
             justify='left',
             wraplength=660,
@@ -1758,21 +1768,21 @@ class MainWindow:
             t_lbl = ctk.CTkLabel(
                 card,
                 text=f'第 {idx + 1} 次',
-                font=(_FONT, 12, 'bold'),
+                font=(_FONT, 13, 'bold'),
                 text_color=C_MUTED,
             )
             t_lbl.pack(anchor='w', padx=14, pady=(12, 2))
             time_lbl = ctk.CTkLabel(
                 card,
                 text='--:--',
-                font=(_FONT, 22, 'bold'),
+                font=(_FONT, 24, 'bold'),
                 text_color=C_TEXT,
             )
             time_lbl.pack(anchor='w', padx=14)
             st_lbl = ctk.CTkLabel(
                 card,
                 text='等待中',
-                font=(_FONT, 12),
+                font=(_FONT, 13),
                 text_color=C_MUTED,
                 wraplength=240,
                 justify='left',
@@ -1794,7 +1804,7 @@ class MainWindow:
         ctk.CTkButton(
             btn_row,
             text='🔍 只读预览最近一封（绝不发送）',
-            font=(_FONT, 12, 'bold'),
+            font=(_FONT, 13, 'bold'),
             height=34,
             **_btn_style('primary_outline'),
             command=self._preview_latest_summary,
@@ -1802,7 +1812,7 @@ class MainWindow:
         ctk.CTkButton(
             btn_row,
             text='📥 拉取今日草稿到下午档（仅暂存）',
-            font=(_FONT, 12),
+            font=(_FONT, 13),
             height=34,
             **_btn_style('secondary'),
             command=lambda: self._manual_pull_summary(False),
@@ -1810,7 +1820,7 @@ class MainWindow:
         ctk.CTkButton(
             btn_row,
             text='🚀 立即扫描并发送今日日报',
-            font=(_FONT, 12),
+            font=(_FONT, 13),
             height=34,
             **_btn_style('primary'),
             command=lambda: self._manual_pull_summary(True),
@@ -1818,7 +1828,7 @@ class MainWindow:
         ctk.CTkButton(
             btn_row,
             text='⚡ 触发工作台日志',
-            font=(_FONT, 12),
+            font=(_FONT, 13),
             height=34,
             **_btn_style('primary_outline'),
             command=self._manual_workbench_trigger,
@@ -1827,7 +1837,7 @@ class MainWindow:
         self._sum_op_status = ctk.CTkLabel(
             prev_card,
             text='点击上方「只读预览」可安全验证最新草稿的提取排版效果。',
-            font=(_FONT, 12),
+            font=(_FONT, 13),
             text_color=C_MUTED,
         )
         self._sum_op_status.grid(
@@ -1837,7 +1847,7 @@ class MainWindow:
         self._sum_wb_status = ctk.CTkLabel(
             prev_card,
             text='',
-            font=(_FONT, 11),
+            font=(_FONT, 12),
             text_color=C_MUTED,
             anchor='w',
         )
@@ -1847,7 +1857,7 @@ class MainWindow:
 
         self._sum_preview_box = ctk.CTkTextbox(
             prev_card,
-            font=(_FONT, 12),
+            font=(_FONT, 13),
             fg_color=C_SURFACE_ALT,
             border_width=1,
             border_color=C_BORDER,
@@ -2042,13 +2052,13 @@ class MainWindow:
         ctk.CTkLabel(
             r1,
             text='📚 历史日报（本地归档）',
-            font=(_FONT, 17, 'bold'),
+            font=(_FONT, 18, 'bold'),
             text_color=C_TEXT,
         ).pack(side='left')
         self._hist_stats_lbl = ctk.CTkLabel(
             top_inner,
             text='',
-            font=(_FONT, 11),
+            font=(_FONT, 12),
             text_color=C_MUTED,
             anchor='w',
             justify='left',
@@ -2061,7 +2071,7 @@ class MainWindow:
                 '💡 若同步仅拉到近 30 天邮件，请到邮箱网页端「设置 → 客户端设置 → 收取选项」'
                 '将 IMAP 收取范围改为「全部」并保存，再点右侧同步即可拉取全部历史。'
             ),
-            font=(_FONT, 11),
+            font=(_FONT, 12),
             text_color=C_MUTED,
             anchor='w',
             justify='left',
@@ -2084,7 +2094,7 @@ class MainWindow:
         ctk.CTkButton(
             r2,
             text='搜索',
-            font=(_FONT, 12),
+            font=(_FONT, 13),
             height=30,
             width=58,
             fg_color=C_NEUTRAL_BTN,
@@ -2094,14 +2104,14 @@ class MainWindow:
         ).pack(side='left', padx=(6, 0))
 
         self._hist_sync_status = ctk.CTkLabel(
-            r2, text='', font=(_FONT, 11), text_color=C_PRIMARY
+            r2, text='', font=(_FONT, 12), text_color=C_PRIMARY
         )
         self._hist_sync_status.pack(side='left', padx=(10, 0))
 
         self._hist_sync_btn = ctk.CTkButton(
             r2,
             text='🔄 同步邮箱「已发送」全部历史',
-            font=(_FONT, 12, 'bold'),
+            font=(_FONT, 13, 'bold'),
             height=30,
             fg_color=C_PRIMARY,
             hover_color=C_PRIMARY_HOVER,
@@ -2114,7 +2124,7 @@ class MainWindow:
         r3 = ctk.CTkFrame(top_inner, fg_color='transparent')
         r3.pack(fill='x', pady=(8, 0))
         ctk.CTkLabel(
-            r3, text='快速勾选：', font=(_FONT, 12), text_color=C_MUTED
+            r3, text='快速勾选：', font=(_FONT, 13), text_color=C_MUTED
         ).pack(side='left')
         for label, rkey in (
             ('最近一周', 'week'),
@@ -2125,7 +2135,7 @@ class MainWindow:
             ctk.CTkButton(
                 r3,
                 text=label,
-                font=(_FONT, 11),
+                font=(_FONT, 12),
                 height=28,
                 width=72,
                 fg_color=C_PRIMARY_SOFT,
@@ -2136,7 +2146,7 @@ class MainWindow:
         ctk.CTkButton(
             r3,
             text='清空勾选',
-            font=(_FONT, 11),
+            font=(_FONT, 12),
             height=28,
             width=68,
             fg_color=C_NEUTRAL_BTN,
@@ -2149,14 +2159,14 @@ class MainWindow:
         r3b = ctk.CTkFrame(top_inner, fg_color='transparent')
         r3b.pack(fill='x', pady=(6, 0))
         self._hist_checked_lbl = ctk.CTkLabel(
-            r3b, text='已勾选 0 天', font=(_FONT, 12, 'bold'), text_color=C_TEXT
+            r3b, text='已勾选 0 天', font=(_FONT, 13, 'bold'), text_color=C_TEXT
         )
         self._hist_checked_lbl.pack(side='left')
 
         ctk.CTkButton(
             r3b,
             text='📤 导出选中日报 (.md / .txt)',
-            font=(_FONT, 12, 'bold'),
+            font=(_FONT, 13, 'bold'),
             height=30,
             **_btn_style('primary_outline'),
             command=self._export_checked_history,
@@ -2176,13 +2186,13 @@ class MainWindow:
         ctk.CTkLabel(
             left_head,
             text='按日期查看（最新在前）',
-            font=(_FONT, 12, 'bold'),
+            font=(_FONT, 13, 'bold'),
             text_color=C_MUTED,
         ).pack(side='left')
         ctk.CTkButton(
             left_head,
             text='🔄 刷新',
-            font=(_FONT, 11),
+            font=(_FONT, 12),
             width=62,
             height=24,
             fg_color=C_NEUTRAL_BTN,
@@ -2204,7 +2214,7 @@ class MainWindow:
         self._hist_prev_btn = ctk.CTkButton(
             pager,
             text='‹ 上一页',
-            font=(_FONT, 11),
+            font=(_FONT, 12),
             height=26,
             width=66,
             fg_color=C_NEUTRAL_BTN,
@@ -2216,7 +2226,7 @@ class MainWindow:
         self._hist_next_btn = ctk.CTkButton(
             pager,
             text='下一页 ›',
-            font=(_FONT, 11),
+            font=(_FONT, 12),
             height=26,
             width=66,
             fg_color=C_NEUTRAL_BTN,
@@ -2228,7 +2238,7 @@ class MainWindow:
         self._hist_page_lbl = ctk.CTkLabel(
             pager,
             text='第 1 / 1 页 · 共 0 天',
-            font=(_FONT, 11),
+            font=(_FONT, 12),
             text_color=C_MUTED,
         )
         self._hist_page_lbl.pack(side='left', fill='x', expand=True)
@@ -2252,14 +2262,14 @@ class MainWindow:
         self._hist_m_title = ctk.CTkLabel(
             m_hdr,
             text='☀️ 早报（工作计划）',
-            font=(_FONT, 14, 'bold'),
+            font=(_FONT, 15, 'bold'),
             text_color=C_TEXT,
         )
         self._hist_m_title.pack(side='left')
         ctk.CTkButton(
             m_hdr,
             text='📋 复制早报',
-            font=(_FONT, 11),
+            font=(_FONT, 12),
             height=26,
             width=88,
             fg_color=C_NEUTRAL_BTN,
@@ -2271,7 +2281,7 @@ class MainWindow:
         self._hist_m_meta = ctk.CTkLabel(
             m_card,
             text='请选择左侧日期',
-            font=(_FONT, 11),
+            font=(_FONT, 12),
             text_color=C_MUTED,
             anchor='w',
         )
@@ -2280,7 +2290,7 @@ class MainWindow:
         )
         self._hist_m_body = ctk.CTkTextbox(
             m_card,
-            font=(_FONT, 12),
+            font=(_FONT, 13),
             fg_color=C_SURFACE_ALT,
             border_width=1,
             border_color=C_BORDER,
@@ -2301,14 +2311,14 @@ class MainWindow:
         self._hist_a_title = ctk.CTkLabel(
             a_hdr,
             text='🌙 晚报（工作总结）',
-            font=(_FONT, 14, 'bold'),
+            font=(_FONT, 15, 'bold'),
             text_color=C_TEXT,
         )
         self._hist_a_title.pack(side='left')
         ctk.CTkButton(
             a_hdr,
             text='📋 复制晚报',
-            font=(_FONT, 11),
+            font=(_FONT, 12),
             height=26,
             width=88,
             fg_color=C_NEUTRAL_BTN,
@@ -2320,7 +2330,7 @@ class MainWindow:
         self._hist_a_meta = ctk.CTkLabel(
             a_card,
             text='请选择左侧日期',
-            font=(_FONT, 11),
+            font=(_FONT, 12),
             text_color=C_MUTED,
             anchor='w',
         )
@@ -2329,7 +2339,7 @@ class MainWindow:
         )
         self._hist_a_body = ctk.CTkTextbox(
             a_card,
-            font=(_FONT, 12),
+            font=(_FONT, 13),
             fg_color=C_SURFACE_ALT,
             border_width=1,
             border_color=C_BORDER,
@@ -2461,7 +2471,7 @@ class MainWindow:
             ctk.CTkLabel(
                 self._hist_date_scroll,
                 text='暂无历史记录\n请点击上方「同步邮箱已发送全部历史」',
-                font=(_FONT, 12),
+                font=(_FONT, 13),
                 text_color=C_MUTED,
                 justify='center',
             ).pack(pady=30)
@@ -2509,7 +2519,7 @@ class MainWindow:
             btn = ctk.CTkButton(
                 row,
                 text=f'{_date_label(d_str)}  {" ".join(tags)}',
-                font=(_FONT, 12, 'bold' if is_sel else 'normal'),
+                font=(_FONT, 13, 'bold' if is_sel else 'normal'),
                 anchor='w',
                 height=32,
                 corner_radius=6,
@@ -2611,7 +2621,7 @@ class MainWindow:
             btn.configure(
                 fg_color=C_PRIMARY_SELECTED if is_sel else 'transparent',
                 text_color=C_PRIMARY if is_sel else C_TEXT,
-                font=(_FONT, 12, 'bold' if is_sel else 'normal'),
+                font=(_FONT, 13, 'bold' if is_sel else 'normal'),
             )
         self._render_history_detail(date_str)
 
@@ -2728,7 +2738,7 @@ class MainWindow:
         ctk.CTkLabel(
             page,
             text='🌐 网卡控制与单次定时',
-            font=(_FONT, 20, 'bold'),
+            font=(_FONT, 22, 'bold'),
             text_color=C_TEXT,
         ).grid(row=0, column=0, sticky='w', padx=22, pady=(18, 10))
 
@@ -2738,14 +2748,14 @@ class MainWindow:
         self._net_status_lbl = ctk.CTkLabel(
             ctrl_card,
             text='',
-            font=(_FONT, 14, 'bold'),
+            font=(_FONT, 15, 'bold'),
             text_color=C_TEXT,
         )
         self._net_status_lbl.pack(anchor='w', padx=16, pady=(14, 4))
         self._net_plan_lbl = ctk.CTkLabel(
             ctrl_card,
             text='',
-            font=(_FONT, 12),
+            font=(_FONT, 13),
             text_color=C_MUTED,
         )
         self._net_plan_lbl.pack(anchor='w', padx=16, pady=(0, 12))
@@ -2810,7 +2820,7 @@ class MainWindow:
         ctk.CTkLabel(
             oneoff_card,
             text='🕐 单次临时定时（优先于每日计划，执行一次后自动清除）',
-            font=(_FONT, 14, 'bold'),
+            font=(_FONT, 15, 'bold'),
             text_color=C_TEXT,
         ).pack(anchor='w', padx=16, pady=(14, 10))
 
@@ -2824,7 +2834,7 @@ class MainWindow:
         grid_oo = ctk.CTkFrame(oneoff_card, fg_color='transparent')
         grid_oo.pack(fill='x', padx=16, pady=(0, 14))
 
-        ctk.CTkLabel(grid_oo, text='单次断网：', font=(_FONT, 12)).grid(
+        ctk.CTkLabel(grid_oo, text='单次断网：', font=(_FONT, 13)).grid(
             row=0, column=0, sticky='w', pady=4
         )
         ctk.CTkEntry(
@@ -2842,7 +2852,7 @@ class MainWindow:
             command=lambda: self._apply_oneoff('disable'),
         ).grid(row=0, column=3, padx=8)
 
-        ctk.CTkLabel(grid_oo, text='单次开网：', font=(_FONT, 12)).grid(
+        ctk.CTkLabel(grid_oo, text='单次开网：', font=(_FONT, 13)).grid(
             row=1, column=0, sticky='w', pady=4
         )
         ctk.CTkEntry(
@@ -2880,7 +2890,7 @@ class MainWindow:
         ctk.CTkLabel(
             ad_card,
             text='🔌 本机物理网卡列表',
-            font=(_FONT, 14, 'bold'),
+            font=(_FONT, 15, 'bold'),
             text_color=C_TEXT,
         ).pack(anchor='w', padx=16, pady=(14, 8))
         self._net_adapters_box = ctk.CTkFrame(
@@ -2958,7 +2968,7 @@ class MainWindow:
             ctk.CTkLabel(
                 row,
                 text='已连接' if is_up else status,
-                font=(_FONT, 11, 'bold'),
+                font=(_FONT, 12, 'bold'),
                 fg_color=C_SUCCESS_BG if is_up else C_DANGER_BG,
                 text_color=C_SUCCESS_TEXT if is_up else C_DANGER,
                 corner_radius=6,
@@ -2968,7 +2978,7 @@ class MainWindow:
             ctk.CTkLabel(
                 row,
                 text=f'{name}   ({desc})',
-                font=(_FONT, 12),
+                font=(_FONT, 13),
                 text_color=C_TEXT,
             ).pack(side='left', padx=6)
 
@@ -3040,7 +3050,7 @@ class MainWindow:
         box_card.grid_rowconfigure(0, weight=1)
         self._logs_text = ctk.CTkTextbox(
             box_card,
-            font=(_MONO, 11),
+            font=(_MONO, 12),
             fg_color=C_SURFACE_ALT,
             text_color=C_TEXT,
         )
@@ -3105,13 +3115,13 @@ class MainWindow:
         ctk.CTkLabel(
             hdr,
             text='⚙️ 系统设置',
-            font=(_FONT, 20, 'bold'),
+            font=(_FONT, 22, 'bold'),
             text_color=C_TEXT,
         ).pack(side='left')
         ctk.CTkLabel(
             hdr,
             text='所有低频参数集中在此配置，与日常工作台彻底分离',
-            font=(_FONT, 12),
+            font=(_FONT, 13),
             text_color=C_MUTED,
         ).pack(side='left', padx=(12, 0))
 
@@ -3147,14 +3157,14 @@ class MainWindow:
             ctk.CTkLabel(
                 help_card,
                 text=title,
-                font=(_FONT, 11, 'bold'),
+                font=(_FONT, 12, 'bold'),
                 text_color=C_TEXT_SECONDARY,
                 anchor='w',
             ).pack(fill='x', padx=16, pady=(8, 0))
             ctk.CTkLabel(
                 help_card,
                 text=body,
-                font=(_FONT, 11),
+                font=(_FONT, 12),
                 text_color=C_MUTED,
                 justify='left',
                 wraplength=170,
@@ -3168,7 +3178,7 @@ class MainWindow:
         ctk.CTkLabel(
             help_card,
             text='修改后请在对应页面保存。',
-            font=(_FONT, 11),
+            font=(_FONT, 12),
             text_color=C_MUTED,
             justify='left',
             wraplength=170,
@@ -3194,7 +3204,7 @@ class MainWindow:
 
         f1 = ctk.CTkFrame(net_scroll, fg_color='transparent')
         f1.pack(fill='x', pady=4)
-        ctk.CTkLabel(f1, text='管理网卡：', font=(_FONT, 12), width=110, anchor='w').grid(
+        ctk.CTkLabel(f1, text='管理网卡：', font=(_FONT, 13), width=110, anchor='w').grid(
             row=0, column=0, sticky='w', pady=6
         )
         self._s_adapter_box = ctk.CTkComboBox(
@@ -3203,64 +3213,64 @@ class MainWindow:
         self._s_adapter_box.grid(row=0, column=1, columnspan=2, sticky='w')
 
         ctk.CTkCheckBox(
-            f1, text='启用每日断网', variable=self._s_dis_en_var, font=(_FONT, 12)
+            f1, text='启用每日断网', variable=self._s_dis_en_var, font=(_FONT, 13)
         ).grid(row=1, column=0, sticky='w', pady=6)
         ctk.CTkEntry(
             f1, textvariable=self._s_dis_time_var, width=90
         ).grid(row=1, column=1, sticky='w')
         ctk.CTkLabel(
-            f1, text='格式 HH:MM（如 20:30）', font=(_FONT, 11), text_color=C_MUTED
+            f1, text='格式 HH:MM（如 20:30）', font=(_FONT, 12), text_color=C_MUTED
         ).grid(row=1, column=2, sticky='w', padx=8)
 
         ctk.CTkCheckBox(
-            f1, text='启用每日开网', variable=self._s_en_en_var, font=(_FONT, 12)
+            f1, text='启用每日开网', variable=self._s_en_en_var, font=(_FONT, 13)
         ).grid(row=2, column=0, sticky='w', pady=6)
         ctk.CTkEntry(
             f1, textvariable=self._s_en_time_var, width=90
         ).grid(row=2, column=1, sticky='w')
 
         ctk.CTkLabel(
-            f1, text='断网提前提醒：', font=(_FONT, 12), anchor='w'
+            f1, text='断网提前提醒：', font=(_FONT, 13), anchor='w'
         ).grid(row=3, column=0, sticky='w', pady=6)
         ctk.CTkEntry(
             f1, textvariable=self._s_warn_min_var, width=90
         ).grid(row=3, column=1, sticky='w')
         ctk.CTkLabel(
-            f1, text='分钟（0 表示关闭）', font=(_FONT, 11), text_color=C_MUTED
+            f1, text='分钟（0 表示关闭）', font=(_FONT, 12), text_color=C_MUTED
         ).grid(row=3, column=2, sticky='w', padx=8)
 
         ctk.CTkLabel(
-            f1, text='早报默认时间：', font=(_FONT, 12), anchor='w'
+            f1, text='早报默认时间：', font=(_FONT, 13), anchor='w'
         ).grid(row=4, column=0, sticky='w', pady=6)
         ctk.CTkEntry(
             f1, textvariable=self._s_morning_var, width=90
         ).grid(row=4, column=1, sticky='w')
         ctk.CTkLabel(
-            f1, text='定时计划列表上午默认发送时间', font=(_FONT, 11), text_color=C_MUTED
+            f1, text='定时计划列表上午默认发送时间', font=(_FONT, 12), text_color=C_MUTED
         ).grid(row=4, column=2, sticky='w', padx=8)
 
         ctk.CTkLabel(
-            f1, text='列表显示天数：', font=(_FONT, 12), anchor='w'
+            f1, text='列表显示天数：', font=(_FONT, 13), anchor='w'
         ).grid(row=5, column=0, sticky='w', pady=6)
         ctk.CTkEntry(
             f1, textvariable=self._s_days_ahead_var, width=90
         ).grid(row=5, column=1, sticky='w')
         ctk.CTkLabel(
-            f1, text=f'未来 1-{MAX_DAYS_AHEAD} 天', font=(_FONT, 11), text_color=C_MUTED
+            f1, text=f'未来 1-{MAX_DAYS_AHEAD} 天', font=(_FONT, 12), text_color=C_MUTED
         ).grid(row=5, column=2, sticky='w', padx=8)
 
         ctk.CTkCheckBox(
             f1,
             text='每日定时开关网卡跳过周末和法定节假日（含 2026–2027 调休）',
             variable=self._s_net_skip_off_var,
-            font=(_FONT, 12, 'bold'),
+            font=(_FONT, 13, 'bold'),
         ).grid(row=6, column=0, columnspan=3, sticky='w', pady=(10, 4))
 
         ctk.CTkCheckBox(
             f1,
             text='开机自动启动 AutoNetGuard',
             variable=self._s_autostart_var,
-            font=(_FONT, 12),
+            font=(_FONT, 13),
             command=self._toggle_autostart_setting,
         ).grid(row=7, column=0, columnspan=2, sticky='w', pady=(4, 6))
 
@@ -3269,7 +3279,7 @@ class MainWindow:
         ctk.CTkButton(
             bar1,
             text='💾 保存网络与定时设置',
-            font=(_FONT, 12, 'bold'),
+            font=(_FONT, 13, 'bold'),
             height=36,
             fg_color=C_PRIMARY,
             hover_color=C_PRIMARY_HOVER,
@@ -3279,7 +3289,7 @@ class MainWindow:
         ctk.CTkButton(
             bar1,
             text='📌 创建桌面快捷方式',
-            font=(_FONT, 12),
+            font=(_FONT, 13),
             height=36,
             **_btn_style('secondary'),
             command=self.daemon.create_shortcut,
@@ -3308,12 +3318,12 @@ class MainWindow:
             mail_scroll,
             text='启用 SMTP 发信功能',
             variable=self._m_smtp_en,
-            font=(_FONT, 12, 'bold'),
+            font=(_FONT, 13, 'bold'),
         ).grid(row=0, column=0, columnspan=2, sticky='w', pady=(4, 8))
 
         def _row_entry(parent, r, label, var, width=380, show=None, hint=''):
             ctk.CTkLabel(
-                parent, text=label, font=(_FONT, 12), width=120, anchor='w'
+                parent, text=label, font=(_FONT, 13), width=120, anchor='w'
             ).grid(row=r, column=0, sticky='w', pady=4)
             box = ctk.CTkFrame(parent, fg_color='transparent')
             box.grid(row=r, column=1, sticky='ew', pady=4)
@@ -3323,12 +3333,12 @@ class MainWindow:
             ent.pack(side='left')
             if hint:
                 ctk.CTkLabel(
-                    box, text=hint, font=(_FONT, 11), text_color=C_MUTED
+                    box, text=hint, font=(_FONT, 12), text_color=C_MUTED
                 ).pack(side='left', padx=8)
             return ent
 
         ctk.CTkLabel(
-            mail_scroll, text='服务商预填：', font=(_FONT, 12), width=120, anchor='w'
+            mail_scroll, text='服务商预填：', font=(_FONT, 13), width=120, anchor='w'
         ).grid(row=1, column=0, sticky='w', pady=4)
         ctk.CTkComboBox(
             mail_scroll,
@@ -3365,7 +3375,7 @@ class MainWindow:
         ctk.CTkButton(
             test_bar,
             text='💾 保存邮箱配置',
-            font=(_FONT, 12, 'bold'),
+            font=(_FONT, 13, 'bold'),
             height=36,
             fg_color=C_PRIMARY,
             hover_color=C_PRIMARY_HOVER,
@@ -3375,7 +3385,7 @@ class MainWindow:
         ctk.CTkButton(
             test_bar,
             text='✉️ 发测试邮件给自己（不发领导）',
-            font=(_FONT, 12),
+            font=(_FONT, 13),
             height=36,
             **_btn_style('success_outline'),
             command=self._test_smtp_safe,
@@ -3383,7 +3393,7 @@ class MainWindow:
         ctk.CTkButton(
             test_bar,
             text='📥 测试收件箱连接',
-            font=(_FONT, 12),
+            font=(_FONT, 13),
             height=36,
             **_btn_style('secondary'),
             command=self._test_imap_safe,
@@ -3392,7 +3402,7 @@ class MainWindow:
         ctk.CTkLabel(
             mail_scroll,
             textvariable=self._m_test_status,
-            font=(_FONT, 12),
+            font=(_FONT, 13),
             text_color=C_PRIMARY,
             wraplength=760,
             justify='left',
@@ -3431,14 +3441,14 @@ class MainWindow:
             rule_scroll,
             text='启用傍晚工作总结 3 次精准扫描（扫到即发，每日写死仅发 1 次）',
             variable=self._r_sum_en,
-            font=(_FONT, 12, 'bold'),
+            font=(_FONT, 13, 'bold'),
         ).grid(row=0, column=0, columnspan=2, sticky='w', pady=(4, 4))
 
         ctk.CTkCheckBox(
             rule_scroll,
             text='早报/晚报自动跳过周末和法定节假日（内置 2026–2027 国务院调休）',
             variable=self._r_skip_off,
-            font=(_FONT, 12, 'bold'),
+            font=(_FONT, 13, 'bold'),
         ).grid(row=1, column=0, columnspan=2, sticky='w', pady=(2, 8))
 
         _row_entry(rule_scroll, 2, '第 1 次扫描时间：', self._r_scan_time, 100, hint='默认 18:30')
@@ -3482,7 +3492,7 @@ class MainWindow:
                 '（每个工作日首次扫描前自动点击一次「筛选」）'
             ),
             variable=self._r_wb_en,
-            font=(_FONT, 12, 'bold'),
+            font=(_FONT, 13, 'bold'),
         ).grid(row=14, column=0, columnspan=2, sticky='w', pady=(14, 4))
 
         _row_entry(
@@ -3533,7 +3543,7 @@ class MainWindow:
         ctk.CTkButton(
             wb_bar,
             text='🔐 获取当前证书指纹',
-            font=(_FONT, 12),
+            font=(_FONT, 13),
             height=32,
             **_btn_style('primary_outline'),
             command=self._fetch_workbench_pin,
@@ -3541,7 +3551,7 @@ class MainWindow:
         ctk.CTkButton(
             wb_bar,
             text='⚡ 测试触发工作台日志（只发本人邮箱）',
-            font=(_FONT, 12),
+            font=(_FONT, 13),
             height=32,
             **_btn_style('warn_outline'),
             command=self._test_workbench_trigger,
@@ -3549,7 +3559,7 @@ class MainWindow:
         self._r_wb_status = ctk.CTkLabel(
             wb_bar,
             text='',
-            font=(_FONT, 11),
+            font=(_FONT, 12),
             text_color=C_MUTED,
             wraplength=420,
             justify='left',
@@ -3559,7 +3569,7 @@ class MainWindow:
         ctk.CTkButton(
             rule_scroll,
             text='💾 保存扫描与提醒规则',
-            font=(_FONT, 12, 'bold'),
+            font=(_FONT, 13, 'bold'),
             height=36,
             fg_color=C_PRIMARY,
             hover_color=C_PRIMARY_HOVER,

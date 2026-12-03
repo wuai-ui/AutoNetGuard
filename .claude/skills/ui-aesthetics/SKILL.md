@@ -37,7 +37,9 @@ description: Review and improve desktop UI aesthetics for CustomTkinter applicat
 2. **最重要的一个动作/数字**（主按钮、KPI 大数字）
 3. **细节与历史**（列表、日志、说明）
 
-标题 20–22，区块标题 14，正文 12，辅助 11。不要用超过 4 种字号。
+标题 24，区块/卡片标题 15，正文 13，辅助/说明 12。不要用超过 4 种字号。
+
+> 参考：Windows Fluent / Ant Design / GitHub Primer 正文约 14px、说明 12px；macOS 正文 13pt。桌面高密度工具取正文 13、说明 12，避免 11px 以下小字。
 
 ### 1.3 留白节奏
 

@@ -68,14 +68,16 @@
 
 | 用途 | 字号 | 字重 | 颜色 |
 | --- | --- | --- | --- |
-| 页面标题 | 21–22 | bold | C_TEXT |
-| 区块/卡片标题 | 14 | bold | C_TEXT |
-| 正文 | 12 | normal | C_TEXT_SECONDARY |
-| 辅助/说明 | 11 | normal | C_MUTED |
+| 页面标题 | 24 | bold | C_TEXT |
+| 区块/卡片标题 | 15 | bold | C_TEXT |
+| 正文 | 13 | normal | C_TEXT_SECONDARY |
+| 辅助/说明 | 12 | normal | C_MUTED |
 | KPI 数字 | 24–26 | bold | C_TEXT |
-| 按钮 | 12 | normal/bold | 按层级 |
+| 按钮 | 13 | normal/bold | 按层级 |
 
-只使用这 5 档；不要出现 13/15/16/18 混用。
+只使用这 5 档；不要出现 11/14/16/18 混用。
+
+> 参考主流：Windows Fluent / Ant Design / GitHub Primer 正文约 14px、说明 12px；macOS 正文 13pt。桌面高密度工具取正文 13、说明 12。
 
 ## 5. 圆角与间距
 
