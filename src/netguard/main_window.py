@@ -195,14 +195,10 @@ class MainWindow:
         self._nav_indicators: dict[str, ctk.CTkFrame] = {}
         self._pages: dict[str, ctk.CTkFrame] = {}
         self._last_dashboard_sig: tuple = ()
-        self._resizing = False
-        self._resize_after: Optional[str] = None
 
         self._setup_root()
         self._build_layout()
-        self.root.bind(
-            '<Configure>', self._on_root_configure, add='+'
-        )
+        self._schedule_history_auto_refresh()
         self.switch_page('dashboard')
 
     def _setup_root(self) -> None:
@@ -252,21 +248,6 @@ class MainWindow:
 
     def is_visible(self) -> bool:
         return self._visible
-
-    def _on_root_configure(self, event) -> None:
-        if event.widget is not self.root:
-            return
-        self._resizing = True
-        if self._resize_after is not None:
-            try:
-                self.root.after_cancel(self._resize_after)
-            except Exception:
-                pass
-        self._resize_after = self.root.after(180, self._finish_resize)
-
-    def _finish_resize(self) -> None:
-        self._resizing = False
-        self._resize_after = None
 
     # ================= 框架与侧边栏 =================
     def _build_layout(self) -> None:
@@ -460,19 +441,20 @@ class MainWindow:
         elif self.current_page == 'settings':
             self._load_settings_into_form()
 
-    def periodic_tick(self) -> None:
-        """每 2 秒执行一次轻量级增量刷新（隐藏/拖拽缩放时 0 开销）。"""
-        if not self._visible or self._resizing:
-            return
-        self._update_sidebar_indicator()
-        if self.current_page == 'dashboard':
-            self._refresh_dashboard(only_if_changed=True)
-        elif self.current_page == 'summary':
-            self._refresh_summary_page()
-        elif self.current_page == 'history':
+    def _schedule_history_auto_refresh(self) -> None:
+        """每天 08:07 触发一次历史日报刷新，不做 2 秒轮询。"""
+        now = dt.datetime.now()
+        next_run = now.replace(hour=8, minute=7, second=0, microsecond=0)
+        if next_run <= now:
+            next_run += dt.timedelta(days=1)
+        delay = max(1000, int((next_run - now).total_seconds() * 1000))
+        self.root.after(delay, self._on_history_auto_refresh_timer)
+
+    def _on_history_auto_refresh_timer(self) -> None:
+        try:
             self._maybe_auto_refresh_history()
-        elif self.current_page == 'network':
-            self._refresh_network_status_only()
+        finally:
+            self._schedule_history_auto_refresh()
 
     def _update_sidebar_indicator(self) -> None:
         if self.daemon.adapter_up:
@@ -553,6 +535,15 @@ class MainWindow:
         # 快捷操作按钮
         actions = ctk.CTkFrame(head, fg_color='transparent')
         actions.pack(side='right')
+        ctk.CTkButton(
+            actions,
+            text='↻ 刷新',
+            font=(_FONT, 12),
+            height=32,
+            width=70,
+            **_btn_style('secondary'),
+            command=self._refresh_dashboard,
+        ).pack(side='left', padx=4)
         ctk.CTkButton(
             actions,
             text='⚡ 立即断网',
@@ -718,6 +709,7 @@ class MainWindow:
         )
 
     def _refresh_dashboard(self, only_if_changed: bool = False) -> None:
+        self._update_sidebar_indicator()
         status_text = self.daemon.get_status_summary()
         plan_text = self.daemon.get_plan_summary()
         adapter_disp = self.daemon.get_current_adapter_display()
@@ -1752,12 +1744,22 @@ class MainWindow:
         # 顶部标题与硬锁说明
         top = _make_card(page)
         top.grid(row=0, column=0, sticky='ew', padx=22, pady=(16, 10))
+        sum_head = ctk.CTkFrame(top, fg_color='transparent')
+        sum_head.pack(fill='x', padx=18, pady=(14, 4))
         ctk.CTkLabel(
-            top,
+            sum_head,
             text='📨 晚报自动扫描（傍晚 3 次精准扫描公司草稿）',
             font=(_FONT, 18, 'bold'),
             text_color=C_TEXT,
-        ).pack(anchor='w', padx=18, pady=(14, 4))
+        ).pack(side='left')
+        ctk.CTkButton(
+            sum_head,
+            text='↻ 刷新',
+            width=70,
+            height=30,
+            **_btn_style('secondary'),
+            command=self._refresh_summary_page,
+        ).pack(side='right')
         self._sum_desc_lbl = ctk.CTkLabel(
             top,
             text=(
@@ -2396,7 +2398,10 @@ class MainWindow:
             self.daemon.history_store.version
             != self._history_rendered_version
         ):
-            self._refresh_history_page(force=True)
+            if self.current_page == 'history':
+                self._refresh_history_page(force=True)
+            else:
+                self._history_dirty = True
 
     def _refresh_history_page(self, force: bool = False) -> None:
         """按需加载历史日报列表。
@@ -2765,13 +2770,23 @@ class MainWindow:
         # 快捷控制卡
         ctrl_card = _make_card(page)
         ctrl_card.grid(row=1, column=0, sticky='ew', padx=22, pady=6)
+        net_head = ctk.CTkFrame(ctrl_card, fg_color='transparent')
+        net_head.pack(fill='x', padx=16, pady=(14, 4))
         self._net_status_lbl = ctk.CTkLabel(
-            ctrl_card,
+            net_head,
             text='',
             font=(_FONT, 15, 'bold'),
             text_color=C_TEXT,
         )
-        self._net_status_lbl.pack(anchor='w', padx=16, pady=(14, 4))
+        self._net_status_lbl.pack(side='left')
+        ctk.CTkButton(
+            net_head,
+            text='↻ 刷新',
+            width=70,
+            height=30,
+            **_btn_style('secondary'),
+            command=self._refresh_network_page,
+        ).pack(side='right')
         self._net_plan_lbl = ctk.CTkLabel(
             ctrl_card,
             text='',
@@ -2961,6 +2976,7 @@ class MainWindow:
         )
 
     def _refresh_network_page(self) -> None:
+        self._update_sidebar_indicator()
         self._refresh_network_status_only()
         for child in self._net_adapters_box.winfo_children():
             child.destroy()
@@ -4096,17 +4112,7 @@ class AppUIController:
             if not self._stop.is_set():
                 root.after(150, pump)
 
-        def refresh_tick() -> None:
-            if self._stop.is_set():
-                return
-            try:
-                main_win.periodic_tick()
-            except Exception as exc:
-                log(f'主界面刷新异常: {exc}')
-            root.after(2000, refresh_tick)
-
         root.after(150, pump)
-        root.after(2000, refresh_tick)
         try:
             root.mainloop()
         except Exception as exc:
