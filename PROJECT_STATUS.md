@@ -8,6 +8,8 @@
 >
 > 快速交接与运维手册：[HANDOVER.md](HANDOVER.md)  
 > 踩坑与经验清单：[PITFALLS.md](PITFALLS.md)  
+> 按时间倒序开发日志：[DEV_LOG.md](DEV_LOG.md)  
+> 新窗口交接提示词：[NEXT_SESSION_PROMPT.md](NEXT_SESSION_PROMPT.md)  
 > 工作台接口逆向：[WORKBENCH_INTEGRATION.md](WORKBENCH_INTEGRATION.md)  
 > 安全加固与回滚：[SECURITY.md](SECURITY.md)
 

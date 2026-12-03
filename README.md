@@ -7,6 +7,8 @@
 > 完整开发交接手册、架构细节与开发过程踩坑复盘见：[PROJECT_STATUS.md](PROJECT_STATUS.md)  
 > 快速交接、部署运维与故障排查见：[HANDOVER.md](HANDOVER.md)  
 > 全量踩坑与经验清单见：[PITFALLS.md](PITFALLS.md)  
+> 按时间倒序的开发日志见：[DEV_LOG.md](DEV_LOG.md)  
+> 新窗口交接提示词见：[NEXT_SESSION_PROMPT.md](NEXT_SESSION_PROMPT.md)  
 > 公司工作台日志自动触发的接口逆向与集成记录见：[WORKBENCH_INTEGRATION.md](WORKBENCH_INTEGRATION.md)  
 > 安全防护现状、加固措施与剩余 IT 事项见：[SECURITY.md](SECURITY.md)  
 > UI 审美与布局规范（项目 skill）：[.claude/skills/ui-aesthetics/SKILL.md](.claude/skills/ui-aesthetics/SKILL.md)

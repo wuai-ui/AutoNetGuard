@@ -232,6 +232,8 @@ Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{
 - [README.md](README.md)：项目介绍与快速开始
 - [PROJECT_STATUS.md](PROJECT_STATUS.md)：完整开发历程与逐条问题复盘
 - [PITFALLS.md](PITFALLS.md)：踩坑与经验清单
+- [DEV_LOG.md](DEV_LOG.md)：按时间倒序的开发日志
+- [NEXT_SESSION_PROMPT.md](NEXT_SESSION_PROMPT.md)：新窗口交接提示词
 - [WORKBENCH_INTEGRATION.md](WORKBENCH_INTEGRATION.md)：工作台接口逆向与集成记录
 - [SECURITY.md](SECURITY.md)：安全加固、ACL 与回滚
 - [.claude/skills/ui-aesthetics/SKILL.md](.claude/skills/ui-aesthetics/SKILL.md)：UI 审美、布局与配色规范
