@@ -35,6 +35,7 @@ GITHUB_OWNER = 'zfstorm'
 GITHUB_REPO = 'AutoNetGuard'
 GITHUB_REPO_URL = f'https://github.com/{GITHUB_OWNER}/{GITHUB_REPO}'
 GITHUB_RELEASES_URL = f'{GITHUB_REPO_URL}/releases'
+GITHUB_LATEST_RELEASE_URL = f'{GITHUB_RELEASES_URL}/latest'
 GITHUB_RELEASES_API = (
     f'https://api.github.com/repos/{GITHUB_OWNER}/{GITHUB_REPO}/releases/latest'
 )
@@ -217,18 +218,72 @@ def parse_release_payload(
     )
 
 
+def _check_via_release_redirect(
+    current_version: str = __version__,
+    timeout: int = 12,
+    latest_url: str = GITHUB_LATEST_RELEASE_URL,
+) -> UpdateInfo:
+    """当 api.github.com 匿名限频（如公司出口共用 IP）时，降级通过官方 releases/latest 跳转解析。"""
+    with _open_url(latest_url, timeout=timeout, accept='text/html') as resp:
+        final_url = str(resp.geturl() or '').strip()
+    if not is_allowed_github_url(final_url):
+        raise UpdateError('无法确认 GitHub 最新版本地址')
+    match = re.search(r'/releases/tag/([^/?#]+)', final_url)
+    if not match:
+        raise UpdateError('仓库尚未发布公开 Release 版本')
+    tag = urllib.parse.unquote(match.group(1)).strip()
+    latest = tag.lstrip('vV')
+    if not parse_version(latest):
+        raise UpdateError(f'无法解析远程版本号：{tag}')
+
+    encoded_tag = urllib.parse.quote(tag, safe='.-_+')
+    download_url = (
+        f'{GITHUB_RELEASES_URL}/download/{encoded_tag}/{RELEASE_ASSET_NAME}'
+    )
+    sha256_url = (
+        f'{GITHUB_RELEASES_URL}/download/{encoded_tag}/{RELEASE_SHA256_NAME}'
+    )
+    expected_sha256 = ''
+    try:
+        with _open_url(sha256_url, timeout=min(timeout, 12)) as sha_resp:
+            expected_sha256 = extract_sha256(
+                sha_resp.read(4096).decode('utf-8', errors='replace')
+            )
+    except UpdateError:
+        sha256_url = ''
+
+    return UpdateInfo(
+        has_update=is_newer_version(latest, current_version),
+        current_version=current_version,
+        latest_version=latest,
+        tag_name=tag,
+        release_url=final_url,
+        download_url=download_url,
+        sha256_url=sha256_url,
+        expected_sha256=expected_sha256,
+        notes=f'已通过 GitHub Releases 官方页面检测到 {tag}（详情请点击「打开 Releases 页面」查看）。',
+    )
+
+
 def check_for_update(
     current_version: str = __version__,
     timeout: int = 12,
     api_url: str = GITHUB_RELEASES_API,
 ) -> UpdateInfo:
-    """联网查询 GitHub 最新 Release。"""
-    with _open_url(
-        api_url,
-        timeout=timeout,
-        accept='application/vnd.github+json',
-    ) as resp:
-        raw = resp.read(512 * 1024).decode('utf-8', errors='replace')
+    """联网查询 GitHub 最新 Release（API 限频时自动降级走官方 releases/latest 跳转）。"""
+    try:
+        with _open_url(
+            api_url,
+            timeout=timeout,
+            accept='application/vnd.github+json',
+        ) as resp:
+            raw = resp.read(512 * 1024).decode('utf-8', errors='replace')
+    except UpdateError as exc:
+        if '访问频率受限' in str(exc):
+            return _check_via_release_redirect(
+                current_version=current_version, timeout=timeout
+            )
+        raise
     try:
         payload = json.loads(raw)
     except json.JSONDecodeError as exc:

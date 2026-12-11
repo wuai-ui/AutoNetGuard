@@ -194,6 +194,29 @@ class TestUpdater(unittest.TestCase):
         self.assertIn('catch', script)
         self.assertEqual(extract_sha256('abc ' + ('f' * 64)), 'f' * 64)
 
+    def test_fallback_to_release_redirect_on_api_rate_limit(self) -> None:
+        digest = 'c' * 64
+
+        class _RedirectResp(_FakeResp):
+            def geturl(self) -> str:
+                return 'https://github.com/zfstorm/AutoNetGuard/releases/tag/v2.5.0'
+
+        def fake_open(url: str, timeout: int = 15, accept: str = '*/*'):
+            if 'api.github.com' in url:
+                raise UpdateError('GitHub API 访问频率受限，请稍后再试')
+            if url.endswith('/releases/latest'):
+                return _RedirectResp(b'<html></html>')
+            if url.endswith('.sha256'):
+                return _FakeResp(f'{digest}  AutoNetGuard.exe\n'.encode())
+            raise AssertionError('unexpected url: ' + url)
+
+        with patch.object(updater, '_open_url', side_effect=fake_open):
+            info = updater.check_for_update('2.3.0')
+        self.assertTrue(info.has_update)
+        self.assertEqual(info.tag_name, 'v2.5.0')
+        self.assertEqual(info.expected_sha256, digest)
+        self.assertTrue(info.download_url.endswith('/v2.5.0/AutoNetGuard.exe'))
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)
