@@ -646,7 +646,15 @@ class TestWorkSummaryAndSafetyLocks(unittest.TestCase):
         assert rec is not None
         self.assertEqual(rec.date, '2026-11-27')
         self.assertEqual(rec.kind, 'afternoon')
-        self.assertEqual(rec.sent_at, '2026-11-30 08:24:32')
+        expected_local = (
+            dt.datetime(
+                2026, 11, 30, 8, 24, 32,
+                tzinfo=dt.timezone(dt.timedelta(hours=8)),
+            )
+            .astimezone()
+            .strftime('%Y-%m-%d %H:%M:%S')
+        )
+        self.assertEqual(rec.sent_at, expected_local)
 
     def test_history_store_reconciles_body_date_on_load(self) -> None:
         """旧数据加载时按正文首行日期自愈校正，并持久化结果。"""
