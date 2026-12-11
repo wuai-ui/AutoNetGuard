@@ -58,7 +58,7 @@ class TestUpdater(unittest.TestCase):
     def test_allowed_github_urls(self) -> None:
         self.assertTrue(
             is_allowed_github_url(
-                'https://github.com/zfstorm/AutoNetGuard/releases/download/v2.3.0/AutoNetGuard.exe'
+                'https://github.com/wuai-ui/AutoNetGuard/releases/download/v2.3.0/AutoNetGuard.exe'
             )
         )
         self.assertTrue(
@@ -67,7 +67,7 @@ class TestUpdater(unittest.TestCase):
             )
         )
         self.assertFalse(
-            is_allowed_github_url('http://github.com/zfstorm/AutoNetGuard')
+            is_allowed_github_url('http://github.com/wuai-ui/AutoNetGuard')
         )
         self.assertFalse(
             is_allowed_github_url('https://evil.example.com/AutoNetGuard.exe')
@@ -80,7 +80,7 @@ class TestUpdater(unittest.TestCase):
         digest = 'a' * 64
         payload = {
             'tag_name': 'v2.4.0',
-            'html_url': 'https://github.com/zfstorm/AutoNetGuard/releases/tag/v2.4.0',
+            'html_url': 'https://github.com/wuai-ui/AutoNetGuard/releases/tag/v2.4.0',
             'published_at': '2026-12-12T08:00:00Z',
             'body': f'更新内容：\n- 优化体验\nSHA-256: {digest}',
             'assets': [
@@ -88,7 +88,7 @@ class TestUpdater(unittest.TestCase):
                     'name': 'AutoNetGuard.exe',
                     'size': 36000000,
                     'browser_download_url': (
-                        'https://github.com/zfstorm/AutoNetGuard/'
+                        'https://github.com/wuai-ui/AutoNetGuard/'
                         'releases/download/v2.4.0/AutoNetGuard.exe'
                     ),
                 },
@@ -96,7 +96,7 @@ class TestUpdater(unittest.TestCase):
                     'name': 'AutoNetGuard.exe.sha256',
                     'size': 80,
                     'browser_download_url': (
-                        'https://github.com/zfstorm/AutoNetGuard/'
+                        'https://github.com/wuai-ui/AutoNetGuard/'
                         'releases/download/v2.4.0/AutoNetGuard.exe.sha256'
                     ),
                 },
@@ -117,9 +117,9 @@ class TestUpdater(unittest.TestCase):
             current_version='2.3.0',
             latest_version='2.4.0',
             tag_name='v2.4.0',
-            release_url='https://github.com/zfstorm/AutoNetGuard/releases/tag/v2.4.0',
-            download_url='https://github.com/zfstorm/AutoNetGuard/releases/download/v2.4.0/AutoNetGuard.exe',
-            sha256_url='https://github.com/zfstorm/AutoNetGuard/releases/download/v2.4.0/AutoNetGuard.exe.sha256',
+            release_url='https://github.com/wuai-ui/AutoNetGuard/releases/tag/v2.4.0',
+            download_url='https://github.com/wuai-ui/AutoNetGuard/releases/download/v2.4.0/AutoNetGuard.exe',
+            sha256_url='https://github.com/wuai-ui/AutoNetGuard/releases/download/v2.4.0/AutoNetGuard.exe.sha256',
             asset_size=len(fake_exe),
         )
 
@@ -149,8 +149,8 @@ class TestUpdater(unittest.TestCase):
             current_version='2.3.0',
             latest_version='2.4.0',
             tag_name='v2.4.0',
-            release_url='https://github.com/zfstorm/AutoNetGuard/releases/tag/v2.4.0',
-            download_url='https://github.com/zfstorm/AutoNetGuard/releases/download/v2.4.0/AutoNetGuard.exe',
+            release_url='https://github.com/wuai-ui/AutoNetGuard/releases/tag/v2.4.0',
+            download_url='https://github.com/wuai-ui/AutoNetGuard/releases/download/v2.4.0/AutoNetGuard.exe',
             expected_sha256=bad_sha,
         )
         with tempfile.TemporaryDirectory() as tmp:
@@ -170,8 +170,8 @@ class TestUpdater(unittest.TestCase):
             current_version='2.3.0',
             latest_version='2.4.0',
             tag_name='v2.4.0',
-            release_url='https://github.com/zfstorm/AutoNetGuard/releases/tag/v2.4.0',
-            download_url='https://github.com/zfstorm/AutoNetGuard/releases/download/v2.4.0/AutoNetGuard.exe',
+            release_url='https://github.com/wuai-ui/AutoNetGuard/releases/tag/v2.4.0',
+            download_url='https://github.com/wuai-ui/AutoNetGuard/releases/download/v2.4.0/AutoNetGuard.exe',
             expected_sha256=sha,
         )
         with tempfile.TemporaryDirectory() as tmp:
@@ -199,7 +199,7 @@ class TestUpdater(unittest.TestCase):
 
         class _RedirectResp(_FakeResp):
             def geturl(self) -> str:
-                return 'https://github.com/zfstorm/AutoNetGuard/releases/tag/v2.5.0'
+                return 'https://github.com/wuai-ui/AutoNetGuard/releases/tag/v2.5.0'
 
         def fake_open(url: str, timeout: int = 15, accept: str = '*/*'):
             if 'api.github.com' in url:

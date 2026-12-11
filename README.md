@@ -2,7 +2,7 @@
 
 **Windows 智能网卡定时守护 & 自动化早晚报桌面工作台**（`v2.3.0`）
 
-> 🌟 如果这个工具帮到了你，欢迎给项目点一颗 **Star**：https://github.com/zfstorm/AutoNetGuard
+> 🌟 如果这个工具帮到了你，欢迎给项目点一颗 **Star**：https://github.com/wuai-ui/AutoNetGuard
 
 一款轻量、高颜值、注重零误发安全的 Windows 桌面守护工具：把**定时开关网卡**、**早/晚报独立范围随机排期**、**傍晚草稿自动提取发送**、**历史日报本地归档**、**中国法定节假日/调休跳过**与 **GitHub Releases 联网自动更新** 融于一个现代化多页面工作台。
 

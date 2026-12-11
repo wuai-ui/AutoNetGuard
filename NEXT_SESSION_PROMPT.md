@@ -18,7 +18,7 @@
 8. `.claude/skills/ui-aesthetics/SKILL.md`（UI 审美与布局规范）
 
 ## 2. 项目位置与当前状态
-- Git 仓库：`D:\AutoNetGuard`，远端 `git@github.com:zfstorm/AutoNetGuard.git`，分支 `main`。
+- Git 仓库：`D:\AutoNetGuard`，远端 `git@github-wuai:wuai-ui/AutoNetGuard.git`（https://github.com/wuai-ui/AutoNetGuard），分支 `main`。
 - 运行目录：`<部署目录>`（真实 `mail.ini` / `mail_state.json` / `report_history.json` / `scheduled_mails.json` / `guard.log` 都在这里）。
 - 当前版本：以 `src/netguard/__init__.py` 的 `__version__` 为准（交接时为 `2.2.13`）。
 - 当前提交：以 `git -C D:\AutoNetGuard log -1 --oneline` 为准。

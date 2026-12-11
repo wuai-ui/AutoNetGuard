@@ -31,7 +31,7 @@ from typing import Callable, Optional
 from . import APP_NAME, __version__
 from .logging_utils import log
 
-GITHUB_OWNER = 'zfstorm'
+GITHUB_OWNER = 'wuai-ui'
 GITHUB_REPO = 'AutoNetGuard'
 GITHUB_REPO_URL = f'https://github.com/{GITHUB_OWNER}/{GITHUB_REPO}'
 GITHUB_RELEASES_URL = f'{GITHUB_REPO_URL}/releases'

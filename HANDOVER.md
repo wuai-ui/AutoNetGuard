@@ -21,7 +21,7 @@ AutoNetGuard 是一个 Windows 桌面托盘工具，核心能力：
 
 | 项目 | 位置 |
 | --- | --- |
-| Git 仓库 | `D:\AutoNetGuard`（`git@github.com:zfstorm/AutoNetGuard.git`，`main`） |
+| Git 仓库 | `D:\AutoNetGuard`（`https://github.com/wuai-ui/AutoNetGuard`，`main`） |
 | 实际运行目录 | `<部署目录>` |
 | 运行程序 | `<部署目录>\AutoNetGuard.exe` |
 | 源码入口 | `src\auto_net_guard.py` |
