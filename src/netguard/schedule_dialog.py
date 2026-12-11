@@ -793,12 +793,19 @@ def show_schedule_dialog(
                 parent=root,
             )
             return
+        cur_ss = store.snapshot_settings()
+        new_m = normalize_hhmm(morning_var.get())
+        new_a = normalize_hhmm(afternoon_var.get())
+        old_m_end = cur_ss.end_time_for('morning')
+        old_a_end = cur_ss.end_time_for('afternoon')
         store.update_settings(
             ScheduleSettings(
-                morning_time=normalize_hhmm(morning_var.get()),
-                afternoon_time=normalize_hhmm(
-                    afternoon_var.get()
-                ),
+                morning_time=new_m,
+                morning_time_end=old_m_end if old_m_end >= new_m else new_m,
+                morning_step_seconds=cur_ss.step_for('morning'),
+                afternoon_time=new_a,
+                afternoon_time_end=old_a_end if old_a_end >= new_a else new_a,
+                afternoon_step_seconds=cur_ss.step_for('afternoon'),
                 days_ahead=days,
             )
         )

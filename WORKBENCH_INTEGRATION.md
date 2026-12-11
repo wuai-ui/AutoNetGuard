@@ -8,7 +8,7 @@
 
 ## 1. 背景与目标
 
-公司工时系统（苏打 / Soda 低代码工作台）存在一个关键限制：
+公司工时系统（自定义低代码工作台）存在一个关键限制：
 
 - 在系统里填写工作日志后，**不会自动发送邮件**；
 - 必须打开工作台页面，手动点击一次 **「筛选」**，日志机器人才会把当日工作日志发送到本人邮箱；
@@ -46,7 +46,7 @@
 1. 获取验证码：
 
 ```http
-GET /lowcode-service/v1/user/code
+GET <API_PREFIX>/user/code
 ```
 
 返回示例（字段已脱敏）：
@@ -66,13 +66,13 @@ GET /lowcode-service/v1/user/code
 2. 登录：
 
 ```http
-POST /lowcode-service/v1/user/login
+POST <API_PREFIX>/user/login
 Content-Type: application/json
 
 {"username": "<账号>", "password": "<AES 加密后的密码>", "code": "AB12"}
 ```
 
-- 密码加密方式：`AES-128-CBC`，key 与 iv 均为前端固定字符串 `1234567890000000`，输出为 Hex；
+- 密码加密方式：`AES-128-CBC`，key 与 iv 均为前端固定字符串 `<YOUR_16BYTE_KEY>`，输出为 Hex；
 - 登录成功返回 `accessToken`（短期）、`refreshToken`、`user_id`；
 - AutoNetGuard 不持久化 token，每次触发都重新登录。
 
@@ -84,7 +84,7 @@ Content-Type: application/json
 Authorization: Bearer <accessToken>
 User-ID: <user_id>
 timestamp: <毫秒时间戳 + 4 位随机数>
-X-Signature: md5(timestamp + "sodalowcode" + user_id)
+X-Signature: md5(timestamp + "<YOUR_SIGN_SALT>" + user_id)
 tenantid: <租户，可为空>
 locale: zh-cn
 projectId: <项目，可为空>
@@ -100,7 +100,7 @@ projectId: <项目，可为空>
 1. 查询工作台应用：
 
 ```http
-GET /lowcode-service/v1/workbench/apps
+GET <API_PREFIX>/workbench/apps
 ```
 
 按应用名（默认「日志模板」）找到目标应用，取 `_id`。
@@ -108,13 +108,13 @@ GET /lowcode-service/v1/workbench/apps
 2. 查询应用菜单，定位数据表组件：
 
 ```http
-GET /lowcode-service/v1/app/{appId}/menu/get
+GET <API_PREFIX>/app/{appId}/menu/get
 ```
 
 在返回的 `menuList[].widgetGroup` 中找到：
 
 - `widgetType == "data_table"`；
-- `dataConfig.name == "get_people_work_log"`（外部 API 数据源）。
+- `dataConfig.name == "<YOUR_WORK_LOG_DATASOURCE>"`（外部 API 数据源）。
 
 同时找到与该数据表关联的两个筛选组件：
 
@@ -124,7 +124,7 @@ GET /lowcode-service/v1/app/{appId}/menu/get
 3. 触发筛选（等价于点击页面上的「筛选」按钮）：
 
 ```http
-POST /lowcode-service/v1/app/{appId}/dash/queryDashViewData
+POST <API_PREFIX>/app/{appId}/dash/queryDashViewData
 Content-Type: application/json
 ```
 

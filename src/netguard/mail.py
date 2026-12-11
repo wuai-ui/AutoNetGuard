@@ -32,7 +32,7 @@ from email.parser import BytesParser
 from email.policy import default as default_policy
 from email.utils import formatdate, getaddresses, make_msgid, parseaddr
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Callable, Iterable, Optional
 
 from .config import is_valid_hhmm, normalize_hhmm
 from .logging_utils import log
@@ -46,6 +46,7 @@ from .report_history import (
 from .scheduled_mail import (
     GRACE_HOURS,
     ScheduledMail,
+    ScheduleSettings,
     ScheduleStore,
     make_slot_id,
 )
@@ -83,28 +84,57 @@ MAX_OUTBOX = 50
 MAX_ATTEMPTS = 20
 MAX_PROCESSED_IDS = 80
 MAX_SENT_DATE_HISTORY = 180
-SEND_JITTER_MAX_SECONDS = 300  # 发送时间随机偏移上限：设定时间前后 5 分钟
-SEND_JITTER_MIN_GAP_SECONDS = 60  # 至少偏移 1 分钟，确保邮件显示的分钟确实变化
+SEND_STEP_DEFAULT_SECONDS = 60  # 默认最小偏移单位：60 秒（整分钟）
+SEND_STEP_MIN_SECONDS = 1
+SEND_STEP_MAX_SECONDS = 3600
+MAX_SEND_OFFSET_SECONDS = 86400
 NETWORK_READY_DELAY_MINUTES = 5  # 开网后至少等待 5 分钟才允许联网操作
 WORKBENCH_MAX_AUTH_FAILURES = 3  # 工作台连续认证失败上限（防止账号被锁定）
 
 
-def _random_send_offset_seconds() -> int:
-    """生成 [-300, -60] 或 [60, 300] 秒的随机发送偏移。
+def _hhmm_to_seconds(hhmm: str, fallback: str = '08:00') -> int:
+    normalized = normalize_hhmm(hhmm, fallback)
+    hour, minute = map(int, normalized.split(':'))
+    return hour * 3600 + minute * 60
 
-    不使用循环拒绝采样，避免任何情况下无法退出；最小偏移 60 秒，
-    确保邮件客户端按分钟显示时不再与设定时间完全相同。
-    """
-    return random.choice(
-        (
-            random.randint(
-                -SEND_JITTER_MAX_SECONDS, -SEND_JITTER_MIN_GAP_SECONDS
-            ),
-            random.randint(
-                SEND_JITTER_MIN_GAP_SECONDS, SEND_JITTER_MAX_SECONDS
-            ),
-        )
+
+def _format_time_display(moment: datetime.datetime) -> str:
+    return (
+        moment.strftime('%H:%M:%S')
+        if moment.second
+        else moment.strftime('%H:%M')
     )
+
+
+def _random_range_offset_seconds(
+    start_hhmm: str,
+    end_hhmm: str,
+    step_seconds: int = SEND_STEP_DEFAULT_SECONDS,
+    fallback: str = '08:00',
+) -> int:
+    """在 [start_hhmm, end_hhmm] 内按 step_seconds 的整数倍随机生成偏移（秒）。
+
+    例如 07:50 ~ 08:10、步长 60 秒 → 偏移为 0, 60, 120, ..., 1200，
+    对应 07:50、07:51、07:52 ... 08:10（全部为整分钟）。起止相同则返回 0。
+    """
+    start_sec = _hhmm_to_seconds(start_hhmm, fallback)
+    end_sec = (
+        _hhmm_to_seconds(end_hhmm, fallback)
+        if str(end_hhmm or '').strip()
+        else start_sec
+    )
+    span = end_sec - start_sec
+    if span <= 0:
+        return 0
+    step = _clamp(
+        _safe_int(str(step_seconds), SEND_STEP_DEFAULT_SECONDS),
+        SEND_STEP_MIN_SECONDS,
+        SEND_STEP_MAX_SECONDS,
+    )
+    max_steps = span // step
+    if max_steps <= 0:
+        return 0
+    return random.randint(0, max_steps) * step
 ERROR_LOG_INTERVAL = 600  # 秒，避免故障刷屏
 DEFAULT_PLAN_REMIND_TIME = '16:00'
 DEFAULT_PLAN_MIN_STOCK_DAYS = 1
@@ -206,6 +236,8 @@ class MailConfig:
     summary_exclude_sections: str = DEFAULT_SUMMARY_EXCLUDE
     summary_only_today: bool = True
     summary_scan_time: str = DEFAULT_SUMMARY_SCAN_TIME
+    summary_scan_time_end: str = ''
+    summary_random_step_seconds: int = SEND_STEP_DEFAULT_SECONDS
     summary_retry_minutes: int = DEFAULT_SUMMARY_RETRY_MINUTES
     summary_before_disable_minutes: int = (
         DEFAULT_SUMMARY_BEFORE_DISABLE_MINUTES
@@ -256,7 +288,7 @@ class MailState:
     workbench_auth_fail_date: str = ''
     workbench_auth_fail_count: int = 0
 
-    # 每日早报/晚报随机发送偏移（按日期固定，单位秒，范围 ±300）
+    # 每日早报/晚报范围随机偏移（按日期固定，单位秒，相对各自开始时间的非负步长整数倍）
     send_jitter: dict[str, dict[str, int]] = field(default_factory=dict)
 
     # 常驻告警状态（必须手动关闭或补发成功后才清除）
@@ -467,6 +499,24 @@ def load_mail_config(path: Path = MAIL_CONFIG_FILE) -> MailConfig:
         section.get('summary_scan_time') or DEFAULT_SUMMARY_SCAN_TIME,
         DEFAULT_SUMMARY_SCAN_TIME,
     )
+    raw_scan_end = (section.get('summary_scan_time_end') or '').strip()
+    if raw_scan_end:
+        scan_end = normalize_hhmm(raw_scan_end, config.summary_scan_time)
+        config.summary_scan_time_end = (
+            scan_end
+            if scan_end >= config.summary_scan_time
+            else config.summary_scan_time
+        )
+    else:
+        config.summary_scan_time_end = ''
+    config.summary_random_step_seconds = _clamp(
+        _safe_int(
+            section.get('summary_random_step_seconds'),
+            SEND_STEP_DEFAULT_SECONDS,
+        ),
+        SEND_STEP_MIN_SECONDS,
+        SEND_STEP_MAX_SECONDS,
+    )
     config.summary_retry_minutes = _clamp(
         _safe_int(
             section.get('summary_retry_minutes'),
@@ -589,6 +639,8 @@ summary_to = {_single_line(config.summary_to)}
 summary_exclude_sections = {_single_line(config.summary_exclude_sections)}
 summary_only_today = {flag(config.summary_only_today)}
 summary_scan_time = {normalize_hhmm(config.summary_scan_time, DEFAULT_SUMMARY_SCAN_TIME)}
+summary_scan_time_end = {normalize_hhmm(config.summary_scan_time_end, config.summary_scan_time) if str(config.summary_scan_time_end or '').strip() else ''}
+summary_random_step_seconds = {_clamp(int(config.summary_random_step_seconds or SEND_STEP_DEFAULT_SECONDS), SEND_STEP_MIN_SECONDS, SEND_STEP_MAX_SECONDS)}
 summary_retry_minutes = {_clamp(int(config.summary_retry_minutes), 1, 60)}
 summary_before_disable_minutes = {_clamp(int(config.summary_before_disable_minutes), 1, 60)}
 
@@ -717,7 +769,7 @@ def load_mail_state(path: Path = MAIL_STATE_FILE) -> MailState:
                     value = int(slots.get(slot, 0))
                 except (TypeError, ValueError):
                     continue
-                if -600 <= value <= 600:
+                if 0 <= value <= MAX_SEND_OFFSET_SECONDS:
                     day_map[slot] = value
             if day_map:
                 cleaned_jitter[date_str] = day_map
@@ -1599,12 +1651,16 @@ class MailService:
         before_disable_minutes: int,
         check_morning: bool = True,
         check_summary: bool = True,
+        morning_time_end: str = '',
+        morning_step_seconds: int = SEND_STEP_DEFAULT_SECONDS,
+        scan_time_end: str = '',
+        scan_step_seconds: int = SEND_STEP_DEFAULT_SECONDS,
     ) -> str:
-        """校验邮件相关时间是否全部落在联网窗口内，返回错误文案（空为通过）。
+        """校验邮件相关时间范围与步长是否全部落在联网窗口内，返回错误文案（空为通过）。
 
         校验同时考虑：
         - 开网后 5 分钟才允许联网；
-        - 早报/晚报 ±5 分钟随机偏移；
+        - 早报/晚报各自的起止时间范围与最小偏移步长（整数秒）；
         - 工作台触发早于首次扫描 workbench_minutes 分钟；
         - 第二次扫描窗口与第三次「断网前」扫描必须早于断网时间。
         """
@@ -1623,9 +1679,18 @@ class MailService:
             minutes=NETWORK_READY_DELAY_MINUTES
         )
         disable = at(disable_time, '19:30')
-        jitter = datetime.timedelta(minutes=5)
-        morning = at(morning_time, '08:00')
-        scan = at(scan_time, '18:30')
+        morning_start = at(morning_time, '08:00')
+        morning_end = (
+            at(morning_time_end, morning_time)
+            if str(morning_time_end or '').strip()
+            else morning_start
+        )
+        scan_start = at(scan_time, '18:30')
+        scan_end = (
+            at(scan_time_end, scan_time)
+            if str(scan_time_end or '').strip()
+            else scan_start
+        )
         retry = datetime.timedelta(
             minutes=max(1, min(60, int(retry_minutes or 10)))
         )
@@ -1636,6 +1701,50 @@ class MailService:
             minutes=max(1, min(60, int(before_disable_minutes or 10)))
         )
 
+        if check_morning:
+            if morning_end < morning_start:
+                return (
+                    f'早报结束时间 {morning_end:%H:%M} 不能早于开始时间 '
+                    f'{morning_start:%H:%M}。'
+                )
+            if not (
+                SEND_STEP_MIN_SECONDS
+                <= int(morning_step_seconds)
+                <= SEND_STEP_MAX_SECONDS
+            ):
+                return (
+                    f'早报最小偏移单位必须在 {SEND_STEP_MIN_SECONDS}–'
+                    f'{SEND_STEP_MAX_SECONDS} 秒之间。'
+                )
+            m_span = int((morning_end - morning_start).total_seconds())
+            if m_span > 0 and int(morning_step_seconds) > m_span:
+                return (
+                    f'早报最小偏移单位（{int(morning_step_seconds)} 秒）'
+                    f'大于早报时间范围跨度（{m_span} 秒），请调小步长或扩大范围。'
+                )
+
+        if check_summary:
+            if scan_end < scan_start:
+                return (
+                    f'晚报结束时间 {scan_end:%H:%M} 不能早于开始时间 '
+                    f'{scan_start:%H:%M}。'
+                )
+            if not (
+                SEND_STEP_MIN_SECONDS
+                <= int(scan_step_seconds)
+                <= SEND_STEP_MAX_SECONDS
+            ):
+                return (
+                    f'晚报最小偏移单位必须在 {SEND_STEP_MIN_SECONDS}–'
+                    f'{SEND_STEP_MAX_SECONDS} 秒之间。'
+                )
+            a_span = int((scan_end - scan_start).total_seconds())
+            if a_span > 0 and int(scan_step_seconds) > a_span:
+                return (
+                    f'晚报最小偏移单位（{int(scan_step_seconds)} 秒）'
+                    f'大于晚报时间范围跨度（{a_span} 秒），请调小步长或扩大范围。'
+                )
+
         if enable_enabled and disable_enabled and ready >= disable:
             return (
                 f'联网窗口配置异常：开网后 {NETWORK_READY_DELAY_MINUTES} 分钟'
@@ -1643,40 +1752,36 @@ class MailService:
             )
 
         if enable_enabled:
-            if check_morning:
-                earliest_morning = ready + jitter
-                if morning < earliest_morning:
-                    return (
-                        f'早报设定时间 {morning_time} 早于允许时间：'
-                        f'开网后 {NETWORK_READY_DELAY_MINUTES} 分钟且预留 '
-                        f'±5 分钟随机偏移，最早只能设为 '
-                        f'{earliest_morning:%H:%M}。'
-                    )
+            if check_morning and morning_start < ready:
+                return (
+                    f'早报开始时间 {morning_start:%H:%M} 早于允许时间：'
+                    f'开网后 {NETWORK_READY_DELAY_MINUTES} 分钟才允许联网，'
+                    f'最早只能设为 {ready:%H:%M}。'
+                )
             if check_summary:
-                earliest_scan = ready + jitter + workbench_lead
-                if scan < earliest_scan:
+                earliest_scan = ready + workbench_lead
+                if scan_start < earliest_scan:
                     return (
-                        f'晚报扫描设定时间 {scan_time} 早于允许时间：'
-                        f'工作台需在开网后 {NETWORK_READY_DELAY_MINUTES} 分钟、'
-                        f'预留下随机偏移与 {int(workbench_lead.total_seconds() // 60)} '
+                        f'晚报扫描开始时间 {scan_start:%H:%M} 早于允许时间：'
+                        f'工作台需在开网后 {NETWORK_READY_DELAY_MINUTES} 分钟并预留 '
+                        f'{int(workbench_lead.total_seconds() // 60)} '
                         f'分钟触发提前量，最早只能设为 {earliest_scan:%H:%M}。'
                     )
 
         if disable_enabled:
-            if check_morning and morning + jitter >= disable:
+            if check_morning and morning_end >= disable:
                 return (
-                    f'早报设定时间 {morning_time} 晚于允许时间：'
-                    f'叠加 ±5 分钟随机偏移后必须早于断网时间 '
-                    f'{disable_time}。'
+                    f'早报结束时间 {morning_end:%H:%M} 晚于允许时间：'
+                    f'必须早于断网时间 {disable_time}。'
                 )
             if check_summary:
-                second_scan = scan + jitter + retry
+                second_scan = scan_end + retry
                 if second_scan + datetime.timedelta(
                     minutes=SUMMARY_SCAN_WINDOW_MINUTES
                 ) > disable:
                     return (
-                        f'晚报扫描设定时间 {scan_time} 晚于允许时间：'
-                        f'第二次扫描窗口（约 {second_scan:%H:%M} 起 '
+                        f'晚报扫描结束时间 {scan_end:%H:%M} 晚于允许时间：'
+                        f'第二次扫描窗口（最晚约 {second_scan:%H:%M} 起 '
                         f'{SUMMARY_SCAN_WINDOW_MINUTES} 分钟）可能超过断网时间 '
                         f'{disable_time}。'
                     )
@@ -1684,44 +1789,123 @@ class MailService:
                 if third_scan <= second_scan:
                     return (
                         f'断网前 {int(before.total_seconds() // 60)} 分钟的'
-                        f'第三次扫描（{third_scan:%H:%M}）必须晚于第二次扫描'
-                        f'（{second_scan:%H:%M}），请提前晚报扫描时间或调整断网时间。'
+                        f'第三次扫描（{third_scan:%H:%M}）必须晚于最晚第二次扫描'
+                        f'（{second_scan:%H:%M}），请提前晚报范围或调整断网时间。'
                     )
         return ''
 
-    # ---------------- 每日发送时间随机偏移（±5 分钟，按日固定） ----------------
-    def _daily_jitter(self, date_str: str, slot: str) -> int:
-        """返回某天早报/晚报的随机发送偏移（秒），首次访问时生成并持久化。"""
+    # ---------------- 每日发送时间范围随机偏移（按最小步长整数倍，按日固定） ----------------
+    def _slot_random_spec(
+        self, slot: str, config: Optional[MailConfig] = None
+    ) -> tuple[str, str, int]:
+        """返回指定槽位当前的 (开始时间 HH:MM, 结束时间 HH:MM, 最小偏移步长秒)。"""
+        if slot == 'morning':
+            if self.schedule_store is not None:
+                ss = self.schedule_store.snapshot_settings()
+                start = normalize_hhmm(ss.morning_time, '08:00')
+                end = ss.end_time_for('morning') or start
+                step = ss.step_for('morning')
+                return start, end, step
+            return '08:00', '08:00', SEND_STEP_DEFAULT_SECONDS
+        if slot == 'afternoon':
+            cfg = config if config is not None else self.snapshot_config()
+            start = normalize_hhmm(
+                cfg.summary_scan_time, DEFAULT_SUMMARY_SCAN_TIME
+            )
+            raw_end = str(cfg.summary_scan_time_end or '').strip()
+            end = normalize_hhmm(raw_end, start) if raw_end else start
+            if end < start:
+                end = start
+            step = _clamp(
+                _safe_int(
+                    str(cfg.summary_random_step_seconds),
+                    SEND_STEP_DEFAULT_SECONDS,
+                ),
+                SEND_STEP_MIN_SECONDS,
+                SEND_STEP_MAX_SECONDS,
+            )
+            return start, end, step
+        return '00:00', '00:00', SEND_STEP_DEFAULT_SECONDS
+
+    def reset_send_jitter(
+        self, slots: Optional[Iterable[str]] = None
+    ) -> None:
+        """清除今日及未来日期指定槽位的已缓存随机偏移，使新范围/步长立即生效。"""
+        target_slots = (
+            set(slots)
+            if slots is not None
+            else {'morning', 'afternoon'}
+        )
+        today_str = datetime.date.today().isoformat()
+        with self._lock:
+            changed = False
+            for day_key in list(self.state.send_jitter.keys()):
+                if day_key < today_str:
+                    continue
+                day_map = self.state.send_jitter.get(day_key)
+                if not isinstance(day_map, dict):
+                    continue
+                for slot in list(target_slots):
+                    if slot in day_map:
+                        del day_map[slot]
+                        changed = True
+                if not day_map:
+                    del self.state.send_jitter[day_key]
+            if changed:
+                save_mail_state(self.state, self.state_path)
+
+    def _daily_jitter(
+        self,
+        date_str: str,
+        slot: str,
+        config: Optional[MailConfig] = None,
+    ) -> int:
+        """返回某天早报/晚报相对开始时间的随机偏移（秒），首次访问时生成并持久化。
+
+        若已缓存值因范围或步长调整不再合法（越界或非步长整数倍），自动重算并保存。
+        """
         if slot not in ('morning', 'afternoon'):
+            return 0
+        start_hhmm, end_hhmm, step = self._slot_random_spec(slot, config)
+        fallback = '08:00' if slot == 'morning' else DEFAULT_SUMMARY_SCAN_TIME
+        span = max(
+            0,
+            _hhmm_to_seconds(end_hhmm, fallback)
+            - _hhmm_to_seconds(start_hhmm, fallback),
+        )
+        if span <= 0:
             return 0
         with self._lock:
             day_map = self.state.send_jitter.get(date_str)
             if not isinstance(day_map, dict):
                 day_map = {}
-            if any(
-                key not in day_map
-                for key in ('morning', 'afternoon')
+            cached = day_map.get(slot)
+            if (
+                isinstance(cached, int)
+                and 0 <= cached <= span
+                and (cached % step == 0)
             ):
-                for key in ('morning', 'afternoon'):
-                    if key not in day_map:
-                        day_map[key] = _random_send_offset_seconds()
-                self.state.send_jitter[date_str] = day_map
-                # 只保留最近 14 天，避免状态文件无限增长
-                try:
-                    cutoff = (
-                        datetime.date.fromisoformat(date_str)
-                        - datetime.timedelta(days=14)
-                    ).isoformat()
-                    self.state.send_jitter = {
-                        day: value
-                        for day, value in self.state.send_jitter.items()
-                        if day >= cutoff
-                    }
-                except ValueError:
-                    pass
-                save_mail_state(self.state, self.state_path)
-                day_map = self.state.send_jitter.get(date_str, day_map)
-            return int(day_map.get(slot, 0))
+                return cached
+            generated = _random_range_offset_seconds(
+                start_hhmm, end_hhmm, step, fallback=fallback
+            )
+            day_map[slot] = generated
+            self.state.send_jitter[date_str] = day_map
+            # 只保留最近 14 天，避免状态文件无限增长
+            try:
+                cutoff = (
+                    datetime.date.fromisoformat(date_str)
+                    - datetime.timedelta(days=14)
+                ).isoformat()
+                self.state.send_jitter = {
+                    day: value
+                    for day, value in self.state.send_jitter.items()
+                    if day >= cutoff
+                }
+            except ValueError:
+                pass
+            save_mail_state(self.state, self.state_path)
+            return generated
 
     def _effective_send_moment(
         self, item: ScheduledMail
@@ -1791,7 +1975,7 @@ class MailService:
             disable_dt=self._get_today_disable_dt(day),
             before_disable_minutes=config.summary_before_disable_minutes,
             first_offset_seconds=self._daily_jitter(
-                day.isoformat(), 'afternoon'
+                day.isoformat(), 'afternoon', config=config
             ),
         )
         net_start, _ = self.get_network_window(day)
@@ -1826,9 +2010,19 @@ class MailService:
                 if adjusted is not None
                 else self._effective_send_moment(morning_item)
             )
+        m_start, m_end, m_step = self._slot_random_spec('morning', cfg)
+        a_start, a_end, a_step = self._slot_random_spec('afternoon', cfg)
         return {
-            'morning_offset': self._daily_jitter(today_str, 'morning'),
-            'afternoon_offset': self._daily_jitter(today_str, 'afternoon'),
+            'morning_offset': self._daily_jitter(today_str, 'morning', cfg),
+            'afternoon_offset': self._daily_jitter(
+                today_str, 'afternoon', cfg
+            ),
+            'morning_start': m_start,
+            'morning_end': m_end,
+            'morning_step': m_step,
+            'afternoon_start': a_start,
+            'afternoon_end': a_end,
+            'afternoon_step': a_step,
             'first_morning': first_morning,
             'first_afternoon': slots[0][1] if slots else None,
         }
@@ -1903,7 +2097,7 @@ class MailService:
                 {
                     'slot': slot_no,
                     'label': labels[slot_no],
-                    'time': target_dt.strftime('%H:%M'),
+                    'time': _format_time_display(target_dt),
                     'datetime': target_dt,
                     'status': status,
                     'detail': detail,
@@ -2024,8 +2218,15 @@ class MailService:
             and state.dismissed_morning_missed_date != today_str
             and not self.is_daily_slot_sent(today_str, 'morning')
         ):
-            morning_hhmm = store.snapshot_settings().morning_time
-            mh, mm = map(int, morning_hhmm.split(':'))
+            ss = store.snapshot_settings()
+            morning_start = ss.morning_time
+            morning_end = ss.end_time_for('morning') or morning_start
+            morning_label = (
+                f'{morning_start}~{morning_end}'
+                if morning_end != morning_start
+                else morning_start
+            )
+            mh, mm = map(int, morning_end.split(':'))
             morning_dt = datetime.datetime(
                 today.year, today.month, today.day, mh, mm
             )
@@ -2035,7 +2236,7 @@ class MailService:
                 today_item = store.get(make_slot_id(today_str, 'morning'))
                 if today_item is None or not today_item.has_content():
                     reason = (
-                        f'今日（{today_str}）上午 {morning_hhmm} 的工作计划未编写，'
+                        f'今日（{today_str}）上午 {morning_label} 的工作计划未编写，'
                         '尚未发送！'
                     )
                 elif today_item.last_error:
@@ -2045,7 +2246,7 @@ class MailService:
                     )
                 else:
                     reason = (
-                        f'今日（{today_str}）上午 {morning_hhmm} 的工作计划尚未发送，'
+                        f'今日（{today_str}）上午 {morning_label} 的工作计划尚未发送，'
                         '请检查网络或手动发送！'
                     )
                 alerts.append(
@@ -2281,12 +2482,9 @@ class MailService:
         if store is None:
             return
         current_now = now or datetime.datetime.now()
-        # 先取未来 5 分钟内的待发项，再按「设定时间 + 当天随机偏移」过滤，
-        # 以支持负偏移（实际发送早于设定时间）的情况。
-        candidates = store.due_items(
-            current_now
-            + datetime.timedelta(seconds=SEND_JITTER_MAX_SECONDS)
-        )
+        # 槽位 scheduled_at 对应时间范围起点，偏移量非负，
+        # 因此到期候选集直接取 scheduled_at <= current_now，再按实际发送时刻过滤。
+        candidates = store.due_items(current_now)
         due: list[tuple[ScheduledMail, datetime.datetime]] = []
         for item in candidates:
             effective, reason = self._window_adjusted_send_moment(item)
@@ -2412,7 +2610,7 @@ class MailService:
     def _workbench_auth_locked(
         self, day: Optional[datetime.date] = None
     ) -> bool:
-        """当日认证失败达到上限后，停止继续尝试，避免锁死公司账号。"""
+        """当日认证失败达到上限后，停止继续尝试，避免锁死账号。"""
         today = (day or datetime.date.today()).isoformat()
         with self._lock:
             return (
@@ -2484,7 +2682,6 @@ class MailService:
         schedule = self._workbench_scan_schedule(cfg, today)
         if not schedule:
             return False
-        # 最后一轮扫描前 5 分钟之后不再触发，避免与扫描抢跑
         if current > schedule[-1][1] - datetime.timedelta(minutes=5):
             return False
         if time.monotonic() < self._next_workbench_retry:
@@ -3671,18 +3868,22 @@ class MailService:
         with daemon._lock:
             net_cfg = replace(daemon.config)
         mail_cfg = self.snapshot_config()
-        morning_time = (
-            self.schedule_store.snapshot_settings().morning_time
+        ss = (
+            self.schedule_store.snapshot_settings()
             if self.schedule_store is not None
-            else '08:00'
+            else ScheduleSettings()
         )
         return self.validate_online_schedule(
             enable_enabled=net_cfg.daily_enable_enabled,
             enable_time=value if kind == 'enable' else net_cfg.enable_time,
             disable_enabled=net_cfg.daily_disable_enabled,
             disable_time=value if kind == 'disable' else net_cfg.disable_time,
-            morning_time=morning_time,
+            morning_time=ss.morning_time,
+            morning_time_end=ss.end_time_for('morning'),
+            morning_step_seconds=ss.step_for('morning'),
             scan_time=mail_cfg.summary_scan_time,
+            scan_time_end=mail_cfg.summary_scan_time_end,
+            scan_step_seconds=mail_cfg.summary_random_step_seconds,
             retry_minutes=mail_cfg.summary_retry_minutes,
             workbench_minutes=(
                 mail_cfg.workbench_trigger_minutes

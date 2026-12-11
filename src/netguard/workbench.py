@@ -1,13 +1,12 @@
-"""苏打（Soda）低代码工作台「日志生成机器人」自动触发。
+"""自定义低代码工作台「日志生成机器人」自动触发（占位模板）。
 
 背景：
-    公司工时日志需要在工作台页面手动点击「筛选」，机器人才会把当日工作日志
+    部分低代码工时系统需要在工作台页面手动触发「筛选」，机器人才会把当日工作日志
     发送到本人邮箱；AutoNetGuard 的晚报扫描依赖这封草稿邮件。
 
-实现：
-    只读登录（验证码由接口返回）后，直接调用工作台应用的
-    `/dash/queryDashViewData` 接口，等价于用户点击一次「筛选」。
-    安全边界：日志邮件只会发送到配置的本人邮箱，绝不接触汇报收件人列表。
+说明：
+    公开仓库仅保留通用调用骨架与占位参数，不含任何真实公司地址、签名盐值或密钥；
+    如需对接自有工作台，可通过环境变量或本地配置替换下列占位常量。
 """
 
 from __future__ import annotations
@@ -18,6 +17,7 @@ import gzip
 import hashlib
 import http.client
 import json
+import os
 import random
 import re
 import ssl
@@ -30,12 +30,25 @@ from typing import Optional
 from .logging_utils import log
 
 DEFAULT_WORKBENCH_BASE_URL = ''
-DEFAULT_WORKBENCH_APP_NAME = '日志模板'
-DEFAULT_WORKBENCH_DATASOURCE_NAME = 'get_people_work_log'
+DEFAULT_WORKBENCH_APP_NAME = os.environ.get(
+    'AUTONETGUARD_WORKBENCH_APP_NAME', '日志模板'
+)
+DEFAULT_WORKBENCH_DATASOURCE_NAME = os.environ.get(
+    'AUTONETGUARD_WORKBENCH_DATASOURCE', 'YOUR_WORK_LOG_DATASOURCE'
+)
 DEFAULT_WORKBENCH_TRIGGER_MINUTES = 2
 
-_SODA_AES_KEY = b'1234567890000000'
-_SIGN_SALT = 'sodalowcode'
+_WORKBENCH_API_PREFIX = os.environ.get(
+    'AUTONETGUARD_WORKBENCH_API_PREFIX', '/api/v1'
+).rstrip('/')
+_WORKBENCH_AES_KEY = (
+    os.environ.get('AUTONETGUARD_WORKBENCH_AES_KEY', 'YOUR_16BYTE_KEY0')
+    .encode('utf-8')[:16]
+    .ljust(16, b'0')
+)
+_SIGN_SALT = os.environ.get(
+    'AUTONETGUARD_WORKBENCH_SIGN_SALT', 'YOUR_SIGN_SALT'
+)
 _USER_AGENT = (
     'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
     '(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
@@ -158,7 +171,7 @@ def _encrypt_password(password: str) -> str:
         from Crypto.Util.Padding import pad
     except Exception as exc:
         raise WorkbenchError('缺少 pycryptodome，无法加密工作台密码') from exc
-    cipher = AES.new(_SODA_AES_KEY, AES.MODE_CBC, _SODA_AES_KEY)
+    cipher = AES.new(_WORKBENCH_AES_KEY, AES.MODE_CBC, _WORKBENCH_AES_KEY)
     return cipher.encrypt(
         pad(password.encode('utf-8'), AES.block_size)
     ).hex()
@@ -190,7 +203,7 @@ def _login(
     cert_pin: str = '',
 ) -> tuple[str, str]:
     code_data = _http_json(
-        base_url + '/lowcode-service/v1/user/code',
+        base_url + f'{_WORKBENCH_API_PREFIX}/user/code',
         cert_pin=cert_pin,
     )
     if not isinstance(code_data, dict):
@@ -200,7 +213,7 @@ def _login(
         raise WorkbenchError('验证码接口未返回可用验证码')
     try:
         login_data = _http_json(
-            base_url + '/lowcode-service/v1/user/login',
+            base_url + f'{_WORKBENCH_API_PREFIX}/user/login',
             method='POST',
             body={
                 'username': username,
@@ -240,7 +253,7 @@ def _find_app(
     cert_pin: str = '',
 ) -> str:
     apps = _http_json(
-        base_url + '/lowcode-service/v1/workbench/apps',
+        base_url + f'{_WORKBENCH_API_PREFIX}/workbench/apps',
         headers=_signed_headers(access_token, user_id),
         cert_pin=cert_pin,
     )
@@ -268,7 +281,7 @@ def _find_table_widget(
     cert_pin: str = '',
 ) -> tuple[dict, dict]:
     menu = _http_json(
-        base_url + f'/lowcode-service/v1/app/{app_id}/menu/get',
+        base_url + f'{_WORKBENCH_API_PREFIX}/app/{app_id}/menu/get',
         headers=_signed_headers(access_token, user_id),
         cert_pin=cert_pin,
     )
@@ -389,7 +402,7 @@ def trigger_work_log(
     )
     payload = build_query_payload(entry, table, email, target_day)
     response = _http_json(
-        base + f'/lowcode-service/v1/app/{app_id}/dash/queryDashViewData',
+        base + f'{_WORKBENCH_API_PREFIX}/app/{app_id}/dash/queryDashViewData',
         method='POST',
         body=payload,
         headers=_signed_headers(token, user_id),

@@ -896,6 +896,10 @@ class NetGuardDaemon:
                 self.config.custom_work_days = str(
                     values['custom_work_days'] or ''
                 ).strip()
+            if 'auto_check_update' in values:
+                self.config.auto_check_update = bool(
+                    values['auto_check_update']
+                )
 
             if new_disable != old_disable and at_time(
                 now.date(), new_disable
@@ -952,6 +956,26 @@ class NetGuardDaemon:
         )
         self._refresh_ui()
         self._refresh_menu_now()
+
+    def set_auto_check_update(self, enabled: bool) -> None:
+        with self._lock:
+            self.config.auto_check_update = bool(enabled)
+            self._save_config_locked()
+
+    def should_auto_check_update_today(self) -> bool:
+        today = dt.date.today().isoformat()
+        with self._lock:
+            if not self.config.auto_check_update:
+                return False
+            return self.state.last_update_check_date != today
+
+    def mark_update_checked_today(self) -> None:
+        today = dt.date.today().isoformat()
+        with self._lock:
+            if self.state.last_update_check_date == today:
+                return
+            self.state.last_update_check_date = today
+            self._save_state_locked()
 
     # ================= 主界面与快捷跳转 =================
     def open_main_window(

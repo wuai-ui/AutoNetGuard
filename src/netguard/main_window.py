@@ -31,7 +31,14 @@ from . import APP_NAME, __version__
 from .alerts import PersistentAlertPopup
 from .config import is_valid_hhmm, normalize_hhmm
 from .logging_utils import log
-from .mail import PROVIDERS, MailConfig
+from .mail import (
+    PROVIDERS,
+    SEND_STEP_DEFAULT_SECONDS,
+    SEND_STEP_MAX_SECONDS,
+    SEND_STEP_MIN_SECONDS,
+    MailConfig,
+    _format_time_display,
+)
 from .paths import ICON_FILE, LOG_FILE
 from .scheduled_mail import (
     GRACE_HOURS,
@@ -43,6 +50,15 @@ from .scheduled_mail import (
 )
 from .work_summary import parse_summary_date_strict
 from .workbench import WorkbenchError, _normalize_pin
+from .updater import (
+    GITHUB_RELEASES_URL,
+    GITHUB_REPO_URL,
+    UpdateInfo,
+    check_for_update,
+    download_update,
+    launch_windows_updater,
+    open_github_repo,
+)
 from .winutil import open_path
 
 _FONT = 'Microsoft YaHei UI'
@@ -195,11 +211,14 @@ class MainWindow:
         self._nav_indicators: dict[str, ctk.CTkFrame] = {}
         self._pages: dict[str, ctk.CTkFrame] = {}
         self._last_dashboard_sig: tuple = ()
+        self._latest_update_info: Optional[UpdateInfo] = None
+        self._update_busy = False
 
         self._setup_root()
         self._build_layout()
         self._schedule_history_auto_refresh()
         self.switch_page('dashboard')
+        self.root.after(5000, self._maybe_auto_check_update)
 
     def _setup_root(self) -> None:
         self.root.title(f'{APP_NAME} · 智能网卡与汇报助手')
@@ -237,6 +256,12 @@ class MainWindow:
         elif page == 'schedule_today':
             self.switch_page('schedule')
             self._select_relative_morning(0)
+        elif page == 'update':
+            self.switch_page('settings')
+            try:
+                self._set_tabs.set('  关于与更新  ')
+            except Exception:
+                pass
         elif page in self._pages:
             self.switch_page(page)
         else:
@@ -366,6 +391,36 @@ class MainWindow:
         self._nav_buttons['settings'] = settings_btn
         self._nav_indicators['settings'] = settings_indicator
 
+        self._sidebar_update_btn = ctk.CTkButton(
+            sidebar,
+            text='⬆️  发现新版本',
+            font=(_FONT, 12, 'bold'),
+            anchor='w',
+            height=32,
+            corner_radius=8,
+            fg_color='#1E3A5F',
+            hover_color='#274B7A',
+            text_color='#BFDBFE',
+            command=lambda: self.show('update'),
+        )
+        self._sidebar_update_btn.grid(
+            row=11, column=0, sticky='ew', padx=14, pady=(0, 6)
+        )
+        self._sidebar_update_btn.grid_remove()
+
+        ctk.CTkButton(
+            sidebar,
+            text='⭐  GitHub 开源点星',
+            font=(_FONT, 12),
+            anchor='w',
+            height=30,
+            corner_radius=8,
+            fg_color='transparent',
+            hover_color=C_SIDEBAR_HOVER,
+            text_color='#93C5FD',
+            command=lambda: open_github_repo(),
+        ).grid(row=12, column=0, sticky='ew', padx=14, pady=(0, 6))
+
         self._sidebar_status_lbl = ctk.CTkLabel(
             sidebar,
             text='● 检测网络中…',
@@ -374,7 +429,7 @@ class MainWindow:
             anchor='w',
         )
         self._sidebar_status_lbl.grid(
-            row=11, column=0, sticky='ew', padx=18, pady=(0, 14)
+            row=13, column=0, sticky='ew', padx=18, pady=(0, 14)
         )
 
         # 右侧内容容器
@@ -442,9 +497,20 @@ class MainWindow:
             self._load_settings_into_form()
 
     def _schedule_history_auto_refresh(self) -> None:
-        """每天 08:07 触发一次历史日报刷新，不做 2 秒轮询。"""
+        """每天在早报最晚结束时间 + 2 分钟触发一次历史日报刷新，不做 2 秒轮询。"""
         now = dt.datetime.now()
-        next_run = now.replace(hour=8, minute=7, second=0, microsecond=0)
+        try:
+            ss = self.daemon.schedule_store.snapshot_settings()
+            end_hhmm = ss.end_time_for('morning') or ss.morning_time
+            eh, em = map(int, end_hhmm.split(':'))
+            target = dt.datetime(now.year, now.month, now.day, eh, em) + dt.timedelta(
+                minutes=2
+            )
+            if target.date() != now.date():
+                target = now.replace(hour=23, minute=59, second=0, microsecond=0)
+        except Exception:
+            target = now.replace(hour=8, minute=7, second=0, microsecond=0)
+        next_run = target
         if next_run <= now:
             next_run += dt.timedelta(days=1)
         delay = max(1000, int((next_run - now).total_seconds() * 1000))
@@ -1192,29 +1258,43 @@ class MainWindow:
             else f'⚠️ 下个工作日（{_date_label(next_d)}）未编写'
         )
         actual = self.daemon.mail.get_today_send_times()
+        m_start = actual.get('morning_start') or settings.morning_time
+        m_end = actual.get('morning_end') or settings.end_time_for('morning') or m_start
+        m_step = int(actual.get('morning_step') or settings.step_for('morning'))
+        a_start = actual.get('afternoon_start') or settings.afternoon_time
+        a_end = actual.get('afternoon_end') or settings.end_time_for('afternoon') or a_start
+        a_step = int(actual.get('afternoon_step') or settings.step_for('afternoon'))
         first_morning = actual.get('first_morning')
         if first_morning is not None:
-            morning_actual = first_morning.strftime('%H:%M')
+            morning_actual = _format_time_display(first_morning)
         else:
             try:
-                mh, mm = map(int, settings.morning_time.split(':'))
+                mh, mm = map(int, m_start.split(':'))
                 morning_dt = dt.datetime.combine(
                     dt.date.today(), dt.time(mh, mm)
                 ) + dt.timedelta(seconds=actual['morning_offset'])
-                morning_actual = morning_dt.strftime('%H:%M')
+                morning_actual = _format_time_display(morning_dt)
             except Exception:
-                morning_actual = settings.morning_time
+                morning_actual = m_start
         first_afternoon = actual.get('first_afternoon')
         afternoon_actual = (
-            first_afternoon.strftime('%H:%M')
+            _format_time_display(first_afternoon)
             if first_afternoon is not None
-            else settings.afternoon_time
+            else a_start
+        )
+        m_desc = (
+            f'{m_start}~{m_end}（步长 {m_step}s，今日 {morning_actual}）'
+            if m_end != m_start
+            else f'{m_start}（准点）'
+        )
+        a_desc = (
+            f'{a_start}~{a_end}（步长 {a_step}s，今日 {afternoon_actual}）'
+            if a_end != a_start
+            else f'{a_start}（准点）'
         )
         self._sched_stock_lbl.configure(
             text=(
-                f'上午 {settings.morning_time} / 傍晚 {settings.afternoon_time}'
-                f'（今日实际 {morning_actual} / {afternoon_actual}，'
-                f'±5 分钟随机）\n'
+                f'早报 {m_desc} ｜ 晚报 {a_desc}\n'
                 f'自动跳过周末与节假日 ｜ 连续库存 '
                 f'{stock["consecutive_days"]} 天 ｜ {next_hint}'
             ),
@@ -3206,6 +3286,7 @@ class MainWindow:
         t_net = self._set_tabs.add('  网络定时与开机自启  ')
         t_mail = self._set_tabs.add('  邮箱账号与收件人  ')
         t_rule = self._set_tabs.add('  日报扫描与提醒规则  ')
+        t_about = self._set_tabs.add('  关于与更新  ')
 
         help_card = _make_card(page)
         help_card.grid(
@@ -3238,6 +3319,7 @@ class MainWindow:
             ).pack(fill='x', padx=16, pady=(2, 0))
 
         _help_item('联网窗口', '开网后 5 分钟 ~ 断网时间')
+        _help_item('随机发送', '早/晚报各自按起止范围与最小偏移步长（秒）整数倍随机')
         _help_item('工作台触发', '首次扫描前 2 分钟')
         _help_item('数据保护', 'DPAPI 加密 + 运行目录 ACL')
         _help_item('保存校验', '时间冲突、证书指纹与安全模式会在保存前检查')
@@ -3265,6 +3347,10 @@ class MainWindow:
         self._s_autostart_var = tk.BooleanVar(value=False)
 
         self._s_morning_var = tk.StringVar(value='08:00')
+        self._s_morning_end_var = tk.StringVar(value='08:00')
+        self._s_morning_step_var = tk.StringVar(
+            value=str(SEND_STEP_DEFAULT_SECONDS)
+        )
         self._s_afternoon_var = tk.StringVar(value='18:30')
         self._s_days_ahead_var = tk.StringVar(value='14')
 
@@ -3306,31 +3392,55 @@ class MainWindow:
         ).grid(row=3, column=2, sticky='w', padx=8)
 
         ctk.CTkLabel(
-            f1, text='早报默认时间：', font=(_FONT, 13), anchor='w'
+            f1, text='早报发送范围：', font=(_FONT, 13), anchor='w'
         ).grid(row=4, column=0, sticky='w', pady=6)
+        m_range_box = ctk.CTkFrame(f1, fg_color='transparent')
+        m_range_box.grid(row=4, column=1, columnspan=2, sticky='w')
         ctk.CTkEntry(
-            f1, textvariable=self._s_morning_var, width=90
-        ).grid(row=4, column=1, sticky='w')
+            m_range_box, textvariable=self._s_morning_var, width=82
+        ).pack(side='left')
         ctk.CTkLabel(
-            f1, text='定时计划列表上午默认发送时间', font=(_FONT, 12), text_color=C_MUTED
-        ).grid(row=4, column=2, sticky='w', padx=8)
+            m_range_box, text='—', font=(_FONT, 13), text_color=C_MUTED
+        ).pack(side='left', padx=6)
+        ctk.CTkEntry(
+            m_range_box, textvariable=self._s_morning_end_var, width=82
+        ).pack(side='left')
+        ctk.CTkLabel(
+            m_range_box,
+            text='HH:MM（如 07:50—08:10，起止相同则准点发）',
+            font=(_FONT, 12),
+            text_color=C_MUTED,
+        ).pack(side='left', padx=8)
+
+        ctk.CTkLabel(
+            f1, text='早报最小偏移：', font=(_FONT, 13), anchor='w'
+        ).grid(row=5, column=0, sticky='w', pady=6)
+        ctk.CTkEntry(
+            f1, textvariable=self._s_morning_step_var, width=90
+        ).grid(row=5, column=1, sticky='w')
+        ctk.CTkLabel(
+            f1,
+            text=f'秒（整数步长，如 60 = 整分钟发送，{SEND_STEP_MIN_SECONDS}–{SEND_STEP_MAX_SECONDS}）',
+            font=(_FONT, 12),
+            text_color=C_MUTED,
+        ).grid(row=5, column=2, sticky='w', padx=8)
 
         ctk.CTkLabel(
             f1, text='列表显示天数：', font=(_FONT, 13), anchor='w'
-        ).grid(row=5, column=0, sticky='w', pady=6)
+        ).grid(row=6, column=0, sticky='w', pady=6)
         ctk.CTkEntry(
             f1, textvariable=self._s_days_ahead_var, width=90
-        ).grid(row=5, column=1, sticky='w')
+        ).grid(row=6, column=1, sticky='w')
         ctk.CTkLabel(
             f1, text=f'未来 1-{MAX_DAYS_AHEAD} 天', font=(_FONT, 12), text_color=C_MUTED
-        ).grid(row=5, column=2, sticky='w', padx=8)
+        ).grid(row=6, column=2, sticky='w', padx=8)
 
         ctk.CTkCheckBox(
             f1,
             text='每日定时开关网卡跳过周末和法定节假日（含 2026–2027 调休）',
             variable=self._s_net_skip_off_var,
             font=(_FONT, 13, 'bold'),
-        ).grid(row=6, column=0, columnspan=3, sticky='w', pady=(10, 4))
+        ).grid(row=7, column=0, columnspan=3, sticky='w', pady=(10, 4))
 
         ctk.CTkCheckBox(
             f1,
@@ -3338,7 +3448,7 @@ class MainWindow:
             variable=self._s_autostart_var,
             font=(_FONT, 13),
             command=self._toggle_autostart_setting,
-        ).grid(row=7, column=0, columnspan=2, sticky='w', pady=(4, 6))
+        ).grid(row=8, column=0, columnspan=2, sticky='w', pady=(4, 6))
 
         bar1 = ctk.CTkFrame(net_scroll, fg_color='transparent')
         bar1.pack(fill='x', pady=(14, 4))
@@ -3481,6 +3591,8 @@ class MainWindow:
 
         self._r_sum_en = tk.BooleanVar(value=True)
         self._r_scan_time = tk.StringVar(value='18:30')
+        self._r_scan_end = tk.StringVar(value='18:30')
+        self._r_scan_step = tk.StringVar(value=str(SEND_STEP_DEFAULT_SECONDS))
         self._r_retry_min = tk.StringVar(value='10')
         self._r_before_dis = tk.StringVar(value='10')
         self._r_sender = tk.StringVar(value='')
@@ -3517,18 +3629,50 @@ class MainWindow:
             font=(_FONT, 13, 'bold'),
         ).grid(row=1, column=0, columnspan=2, sticky='w', pady=(2, 8))
 
-        _row_entry(rule_scroll, 2, '第 1 次扫描时间：', self._r_scan_time, 100, hint='默认 18:30')
-        _row_entry(rule_scroll, 3, '第 2 次间隔分钟：', self._r_retry_min, 100, hint='默认 10 分钟（即 18:40）')
-        _row_entry(rule_scroll, 4, '第 3 次断网前：', self._r_before_dis, 100, hint='默认断网前 10 分钟（如 20:20）')
-        _row_entry(rule_scroll, 5, '草稿来源发件人：', self._r_sender, 280)
-        _row_entry(rule_scroll, 6, '草稿主题关键词：', self._r_keyword, 200)
-        _row_entry(rule_scroll, 7, '发出主题模板：', self._r_tpl, 240, hint='{date} 替换为当日 YYYY-MM-DD')
-        _row_entry(rule_scroll, 8, '剔除段落关键词：', self._r_exclude, 280)
-        _row_entry(rule_scroll, 9, '下个工作日提醒：', self._r_remind_time, 100, hint='默认 16:00（周五自动检查下周一早报）')
-        _row_entry(rule_scroll, 10, '早报最低库存天数：', self._r_min_stock, 100, hint='默认 1 个工作日')
+        ctk.CTkLabel(
+            rule_scroll,
+            text='晚报发送范围：',
+            font=(_FONT, 13),
+            width=120,
+            anchor='w',
+        ).grid(row=2, column=0, sticky='w', pady=4)
+        a_range_box = ctk.CTkFrame(rule_scroll, fg_color='transparent')
+        a_range_box.grid(row=2, column=1, sticky='ew', pady=4)
+        ctk.CTkEntry(
+            a_range_box, textvariable=self._r_scan_time, width=82
+        ).pack(side='left')
+        ctk.CTkLabel(
+            a_range_box, text='—', font=(_FONT, 13), text_color=C_MUTED
+        ).pack(side='left', padx=6)
+        ctk.CTkEntry(
+            a_range_box, textvariable=self._r_scan_end, width=82
+        ).pack(side='left')
+        ctk.CTkLabel(
+            a_range_box,
+            text='HH:MM（首次扫描与手写晚报随机范围，起止相同则准点）',
+            font=(_FONT, 12),
+            text_color=C_MUTED,
+        ).pack(side='left', padx=8)
+
         _row_entry(
             rule_scroll,
-            11,
+            3,
+            '晚报最小偏移：',
+            self._r_scan_step,
+            100,
+            hint=f'秒（整数步长，如 60 = 整分钟，与早报独立，{SEND_STEP_MIN_SECONDS}–{SEND_STEP_MAX_SECONDS}）',
+        )
+        _row_entry(rule_scroll, 4, '第 2 次间隔分钟：', self._r_retry_min, 100, hint='默认 10 分钟（第 1 次扫描后）')
+        _row_entry(rule_scroll, 5, '第 3 次断网前：', self._r_before_dis, 100, hint='默认断网前 10 分钟（如 20:20）')
+        _row_entry(rule_scroll, 6, '草稿来源发件人：', self._r_sender, 280)
+        _row_entry(rule_scroll, 7, '草稿主题关键词：', self._r_keyword, 200)
+        _row_entry(rule_scroll, 8, '发出主题模板：', self._r_tpl, 240, hint='{date} 替换为当日 YYYY-MM-DD')
+        _row_entry(rule_scroll, 9, '剔除段落关键词：', self._r_exclude, 280)
+        _row_entry(rule_scroll, 10, '下个工作日提醒：', self._r_remind_time, 100, hint='默认 16:00（周五自动检查下周一早报）')
+        _row_entry(rule_scroll, 11, '早报最低库存天数：', self._r_min_stock, 100, hint='默认 1 个工作日')
+        _row_entry(
+            rule_scroll,
+            12,
             '自定义休假/年假：',
             self._r_custom_off,
             300,
@@ -3536,7 +3680,7 @@ class MainWindow:
         )
         _row_entry(
             rule_scroll,
-            12,
+            13,
             '自定义加班/补班：',
             self._r_custom_work,
             300,
@@ -3544,7 +3688,7 @@ class MainWindow:
         )
         _row_entry(
             rule_scroll,
-            13,
+            14,
             '系统告警独立邮箱：',
             self._r_notify_to,
             280,
@@ -3559,20 +3703,20 @@ class MainWindow:
             ),
             variable=self._r_wb_en,
             font=(_FONT, 13, 'bold'),
-        ).grid(row=14, column=0, columnspan=2, sticky='w', pady=(14, 4))
+        ).grid(row=15, column=0, columnspan=2, sticky='w', pady=(14, 4))
 
         _row_entry(
             rule_scroll,
-            15,
+            16,
             '工作台地址：',
             self._r_wb_url,
             300,
             hint='如 https://<公司工作台地址>:<端口>',
         )
-        _row_entry(rule_scroll, 16, '工作台账号：', self._r_wb_user, 200)
+        _row_entry(rule_scroll, 17, '工作台账号：', self._r_wb_user, 200)
         _row_entry(
             rule_scroll,
-            17,
+            18,
             '工作台密码：',
             self._r_wb_pwd,
             240,
@@ -3581,7 +3725,7 @@ class MainWindow:
         )
         _row_entry(
             rule_scroll,
-            18,
+            19,
             '日志接收邮箱：',
             self._r_wb_email,
             300,
@@ -3589,7 +3733,7 @@ class MainWindow:
         )
         _row_entry(
             rule_scroll,
-            19,
+            20,
             '证书 SHA-256：',
             self._r_wb_pin,
             320,
@@ -3597,7 +3741,7 @@ class MainWindow:
         )
         _row_entry(
             rule_scroll,
-            20,
+            21,
             '提前触发分钟：',
             self._r_wb_min,
             100,
@@ -3605,7 +3749,7 @@ class MainWindow:
         )
 
         wb_bar = ctk.CTkFrame(rule_scroll, fg_color='transparent')
-        wb_bar.grid(row=21, column=0, columnspan=2, sticky='ew', pady=(6, 4))
+        wb_bar.grid(row=22, column=0, columnspan=2, sticky='ew', pady=(6, 4))
         ctk.CTkButton(
             wb_bar,
             text='🔐 获取当前证书指纹',
@@ -3641,7 +3785,157 @@ class MainWindow:
             hover_color=C_PRIMARY_HOVER,
             text_color='#FFFFFF',
             command=self._save_mail_settings,
-        ).grid(row=22, column=0, columnspan=2, sticky='w', pady=(14, 6))
+        ).grid(row=23, column=0, columnspan=2, sticky='w', pady=(14, 6))
+
+        # --- Tab 4: 关于与更新 ---
+        about_scroll = ctk.CTkScrollableFrame(t_about, fg_color='transparent')
+        about_scroll.pack(fill='both', expand=True, padx=10, pady=8)
+
+        repo_card = ctk.CTkFrame(
+            about_scroll,
+            fg_color=C_SURFACE_ALT,
+            corner_radius=10,
+            border_width=1,
+            border_color=C_BORDER,
+        )
+        repo_card.pack(fill='x', pady=(4, 12))
+        ctk.CTkLabel(
+            repo_card,
+            text=f'🛡️ {APP_NAME}  v{__version__}',
+            font=(_FONT, 16, 'bold'),
+            text_color=C_TEXT,
+            anchor='w',
+        ).pack(anchor='w', padx=16, pady=(14, 4))
+        ctk.CTkLabel(
+            repo_card,
+            text='如果觉得好用，欢迎前往 GitHub 点一颗 Star 支持作者，也欢迎提 Issue / PR！',
+            font=(_FONT, 13),
+            text_color=C_TEXT_SECONDARY,
+            anchor='w',
+            wraplength=540,
+            justify='left',
+        ).pack(anchor='w', padx=16, pady=(0, 6))
+        ctk.CTkLabel(
+            repo_card,
+            text=f'开源地址：{GITHUB_REPO_URL}',
+            font=(_MONO, 12),
+            text_color=C_PRIMARY,
+            anchor='w',
+        ).pack(anchor='w', padx=16, pady=(0, 10))
+        repo_btns = ctk.CTkFrame(repo_card, fg_color='transparent')
+        repo_btns.pack(fill='x', padx=16, pady=(0, 14))
+        ctk.CTkButton(
+            repo_btns,
+            text='⭐ 前往 GitHub 点星支持',
+            font=(_FONT, 13, 'bold'),
+            height=34,
+            **_btn_style('primary'),
+            command=lambda: open_github_repo(),
+        ).pack(side='left', padx=(0, 8))
+        ctk.CTkButton(
+            repo_btns,
+            text='📋 复制仓库地址',
+            font=(_FONT, 13),
+            height=34,
+            **_btn_style('secondary'),
+            command=self._copy_github_url,
+        ).pack(side='left')
+        self._u_copy_hint = ctk.CTkLabel(
+            repo_btns,
+            text='',
+            font=(_FONT, 12),
+            text_color=C_SUCCESS_TEXT,
+        )
+        self._u_copy_hint.pack(side='left', padx=10)
+
+        upd_card = ctk.CTkFrame(
+            about_scroll,
+            fg_color=C_SURFACE_ALT,
+            corner_radius=10,
+            border_width=1,
+            border_color=C_BORDER,
+        )
+        upd_card.pack(fill='x', pady=(0, 8))
+        ctk.CTkLabel(
+            upd_card,
+            text='在线检查与自动更新（GitHub Releases）',
+            font=(_FONT, 14, 'bold'),
+            text_color=C_TEXT,
+            anchor='w',
+        ).pack(anchor='w', padx=16, pady=(14, 6))
+
+        self._u_auto_check = tk.BooleanVar(value=True)
+        ctk.CTkCheckBox(
+            upd_card,
+            text='每日启动后在联网窗口内静默检查更新（仅提示，确认后才下载替换）',
+            variable=self._u_auto_check,
+            font=(_FONT, 13),
+            command=self._toggle_auto_check_update,
+        ).pack(anchor='w', padx=16, pady=(0, 8))
+
+        self._u_status_lbl = ctk.CTkLabel(
+            upd_card,
+            text=f'当前版本：v{__version__}（更新仅替换程序本体，绝不覆盖本地配置与历史数据）',
+            font=(_FONT, 12),
+            text_color=C_MUTED,
+            anchor='w',
+            wraplength=540,
+            justify='left',
+        )
+        self._u_status_lbl.pack(anchor='w', padx=16, pady=(0, 8))
+
+        self._u_progress = ctk.CTkProgressBar(
+            upd_card, height=8, progress_color=C_PRIMARY
+        )
+        self._u_progress.set(0)
+        self._u_progress.pack(fill='x', padx=16, pady=(0, 8))
+        self._u_progress.pack_forget()
+
+        upd_btns = ctk.CTkFrame(upd_card, fg_color='transparent')
+        upd_btns.pack(fill='x', padx=16, pady=(0, 10))
+        self._u_check_btn = ctk.CTkButton(
+            upd_btns,
+            text='🔍 立即检查更新',
+            font=(_FONT, 13),
+            height=34,
+            **_btn_style('primary_outline'),
+            command=lambda: self._check_update_async(silent=False),
+        )
+        self._u_check_btn.pack(side='left', padx=(0, 8))
+        self._u_download_btn = ctk.CTkButton(
+            upd_btns,
+            text='⬇️ 下载并更新重启',
+            font=(_FONT, 13, 'bold'),
+            height=34,
+            **_btn_style('primary'),
+            state='disabled',
+            command=self._download_and_apply_update,
+        )
+        self._u_download_btn.pack(side='left', padx=(0, 8))
+        ctk.CTkButton(
+            upd_btns,
+            text='🌐 打开 Releases 页面',
+            font=(_FONT, 13),
+            height=34,
+            **_btn_style('secondary'),
+            command=lambda: open_github_repo(GITHUB_RELEASES_URL),
+        ).pack(side='left')
+
+        self._u_notes_box = ctk.CTkTextbox(
+            upd_card,
+            height=130,
+            font=(_FONT, 12),
+            fg_color=C_CARD,
+            border_width=1,
+            border_color=C_BORDER,
+            corner_radius=8,
+        )
+        self._u_notes_box.pack(fill='x', padx=16, pady=(0, 14))
+        self._u_notes_box.insert(
+            '1.0',
+            '点击「立即检查更新」可查看 GitHub 最新发行版说明与 SHA-256 校验更新。',
+        )
+        self._u_notes_box.configure(state='disabled')
 
     def _apply_provider_preset(self, choice: str) -> None:
         preset = PROVIDERS.get(choice, {})
@@ -3671,9 +3965,12 @@ class MainWindow:
         self._s_warn_min_var.set(str(nc.notify_before_minutes))
         self._s_net_skip_off_var.set(nc.skip_holidays_and_weekends)
         self._s_autostart_var.set(self.daemon.autostart_enabled())
+        self._u_auto_check.set(bool(getattr(nc, 'auto_check_update', True)))
 
         ss = self.daemon.schedule_store.snapshot_settings()
         self._s_morning_var.set(ss.morning_time)
+        self._s_morning_end_var.set(ss.end_time_for('morning') or ss.morning_time)
+        self._s_morning_step_var.set(str(ss.step_for('morning')))
         self._s_afternoon_var.set(ss.afternoon_time)
         self._s_days_ahead_var.set(str(ss.days_ahead))
 
@@ -3695,6 +3992,10 @@ class MainWindow:
 
         self._r_sum_en.set(mc.summary_enabled)
         self._r_scan_time.set(mc.summary_scan_time)
+        self._r_scan_end.set(
+            mc.summary_scan_time_end or mc.summary_scan_time
+        )
+        self._r_scan_step.set(str(mc.summary_random_step_seconds))
         self._r_retry_min.set(str(mc.summary_retry_minutes))
         self._r_before_dis.set(str(mc.summary_before_disable_minutes))
         self._r_sender.set(mc.summary_sender)
@@ -3719,24 +4020,64 @@ class MainWindow:
         self.daemon.toggle_autostart()
         self._s_autostart_var.set(self.daemon.autostart_enabled())
 
+    def _parse_step_seconds(self, raw: str, label: str) -> Optional[int]:
+        text = str(raw or '').strip()
+        try:
+            value = int(text)
+        except ValueError:
+            messagebox.showerror(
+                '格式错误',
+                f'{label}必须为整数秒（如 60 表示整分钟）。',
+                parent=self.root,
+            )
+            return None
+        if not (SEND_STEP_MIN_SECONDS <= value <= SEND_STEP_MAX_SECONDS):
+            messagebox.showerror(
+                '范围错误',
+                f'{label}必须在 {SEND_STEP_MIN_SECONDS}–{SEND_STEP_MAX_SECONDS} 秒之间。',
+                parent=self.root,
+            )
+            return None
+        return value
+
     def _save_network_settings(self) -> None:
+        m_start_raw = self._s_morning_var.get().strip()
+        m_end_raw = self._s_morning_end_var.get().strip() or m_start_raw
+        a_start_raw = self._r_scan_time.get().strip()
+        a_end_raw = self._r_scan_end.get().strip() or a_start_raw
         if (
             not is_valid_hhmm(self._s_dis_time_var.get())
             or not is_valid_hhmm(self._s_en_time_var.get())
-            or not is_valid_hhmm(self._s_morning_var.get())
-            or not is_valid_hhmm(self._r_scan_time.get())
+            or not is_valid_hhmm(m_start_raw)
+            or not is_valid_hhmm(m_end_raw)
+            or not is_valid_hhmm(a_start_raw)
+            or not is_valid_hhmm(a_end_raw)
         ):
             messagebox.showerror(
-                '格式错误', '时间格式必须为 HH:MM（如 08:00、20:30）。', parent=self.root
+                '格式错误', '时间格式必须为 HH:MM（如 07:50、08:10、20:30）。', parent=self.root
             )
+            return
+        m_step = self._parse_step_seconds(
+            self._s_morning_step_var.get(), '早报最小偏移单位'
+        )
+        if m_step is None:
+            return
+        a_step = self._parse_step_seconds(
+            self._r_scan_step.get(), '晚报最小偏移单位'
+        )
+        if a_step is None:
             return
         online_error = self.daemon.mail.validate_online_schedule(
             enable_enabled=bool(self._s_en_en_var.get()),
             enable_time=self._s_en_time_var.get(),
             disable_enabled=bool(self._s_dis_en_var.get()),
             disable_time=self._s_dis_time_var.get(),
-            morning_time=self._s_morning_var.get(),
-            scan_time=self._r_scan_time.get(),
+            morning_time=m_start_raw,
+            morning_time_end=m_end_raw,
+            morning_step_seconds=m_step,
+            scan_time=a_start_raw,
+            scan_time_end=a_end_raw,
+            scan_step_seconds=a_step,
             retry_minutes=_int_or(self._r_retry_min.get(), 10),
             workbench_minutes=(
                 _int_or(self._r_wb_min.get(), 2)
@@ -3775,15 +4116,32 @@ class MainWindow:
                 None,
             )
         self._r_skip_off.set(skip_off)
+        old_ss = self.daemon.schedule_store.snapshot_settings()
+        new_m_start = normalize_hhmm(m_start_raw)
+        new_m_end = normalize_hhmm(m_end_raw, new_m_start)
+        new_a_start = normalize_hhmm(a_start_raw, '18:30')
+        new_a_end = normalize_hhmm(a_end_raw, new_a_start)
         self.daemon.schedule_store.update_settings(
             ScheduleSettings(
-                morning_time=normalize_hhmm(self._s_morning_var.get()),
-                afternoon_time=normalize_hhmm(self._r_scan_time.get(), '18:30'),
+                morning_time=new_m_start,
+                morning_time_end=new_m_end,
+                morning_step_seconds=m_step,
+                afternoon_time=new_a_start,
+                afternoon_time_end=new_a_end,
+                afternoon_step_seconds=a_step,
                 days_ahead=max(
                     1, min(MAX_DAYS_AHEAD, _int_or(self._s_days_ahead_var.get(), 14))
                 ),
             )
         )
+        if (
+            old_ss.morning_time != new_m_start
+            or old_ss.end_time_for('morning') != new_m_end
+            or old_ss.step_for('morning') != m_step
+        ):
+            self.daemon.mail.reset_send_jitter(('morning',))
+        self._s_morning_var.set(new_m_start)
+        self._s_morning_end_var.set(new_m_end)
         messagebox.showinfo('已保存', '网络定时设置已生效。', parent=self.root)
 
     def _collect_mail_config(self) -> MailConfig:
@@ -3811,6 +4169,19 @@ class MainWindow:
             summary_exclude_sections=self._r_exclude.get().strip(),
             summary_scan_time=normalize_hhmm(
                 self._r_scan_time.get(), '18:30'
+            ),
+            summary_scan_time_end=normalize_hhmm(
+                self._r_scan_end.get().strip() or self._r_scan_time.get(),
+                normalize_hhmm(self._r_scan_time.get(), '18:30'),
+            ),
+            summary_random_step_seconds=max(
+                SEND_STEP_MIN_SECONDS,
+                min(
+                    SEND_STEP_MAX_SECONDS,
+                    _int_or(
+                        self._r_scan_step.get(), SEND_STEP_DEFAULT_SECONDS
+                    ),
+                ),
             ),
             summary_retry_minutes=max(
                 1, min(60, _int_or(self._r_retry_min.get(), 10))
@@ -3840,12 +4211,21 @@ class MainWindow:
         )
 
     def _save_mail_settings(self) -> None:
-        if not is_valid_hhmm(self._r_scan_time.get()) or not is_valid_hhmm(
-            self._r_remind_time.get()
+        a_start_raw = self._r_scan_time.get().strip()
+        a_end_raw = self._r_scan_end.get().strip() or a_start_raw
+        if (
+            not is_valid_hhmm(a_start_raw)
+            or not is_valid_hhmm(a_end_raw)
+            or not is_valid_hhmm(self._r_remind_time.get())
         ):
             messagebox.showerror(
-                '时间格式错误', '扫描时间与提醒时间必须为 HH:MM 格式。', parent=self.root
+                '时间格式错误', '晚报范围与提醒时间必须为 HH:MM 格式。', parent=self.root
             )
+            return
+        a_step = self._parse_step_seconds(
+            self._r_scan_step.get(), '晚报最小偏移单位'
+        )
+        if a_step is None:
             return
         with self.daemon._lock:
             net_cfg = replace(self.daemon.config)
@@ -3858,7 +4238,11 @@ class MainWindow:
             disable_enabled=net_cfg.daily_disable_enabled,
             disable_time=net_cfg.disable_time,
             morning_time=schedule_settings.morning_time,
-            scan_time=self._r_scan_time.get(),
+            morning_time_end=schedule_settings.end_time_for('morning'),
+            morning_step_seconds=schedule_settings.step_for('morning'),
+            scan_time=a_start_raw,
+            scan_time_end=a_end_raw,
+            scan_step_seconds=a_step,
             retry_minutes=_int_or(self._r_retry_min.get(), 10),
             workbench_minutes=(
                 _int_or(self._r_wb_min.get(), 2)
@@ -3916,6 +4300,7 @@ class MainWindow:
             cfg = replace(cfg, workbench_cert_sha256=normalized_pin)
             self._r_wb_pin.set(normalized_pin)
 
+        old_mc = self.daemon.mail.snapshot_config()
         pwd_raw = self._m_pwd.get().strip()
         wb_pwd_raw = self._r_wb_pwd.get().strip()
         self.daemon.mail.update_config(
@@ -3935,15 +4320,30 @@ class MainWindow:
             self.daemon._save_config_locked()
             self.daemon._menu_dirty = True
         self._s_net_skip_off_var.set(cfg.skip_holidays_and_weekends)
-        # 同步下午默认时间
+        # 同步下午默认范围与步长
         ss = self.daemon.schedule_store.snapshot_settings()
+        new_a_end = cfg.summary_scan_time_end or cfg.summary_scan_time
         self.daemon.schedule_store.update_settings(
             ScheduleSettings(
                 morning_time=ss.morning_time,
+                morning_time_end=ss.end_time_for('morning'),
+                morning_step_seconds=ss.step_for('morning'),
                 afternoon_time=cfg.summary_scan_time,
+                afternoon_time_end=new_a_end,
+                afternoon_step_seconds=cfg.summary_random_step_seconds,
                 days_ahead=ss.days_ahead,
             )
         )
+        if (
+            old_mc.summary_scan_time != cfg.summary_scan_time
+            or (old_mc.summary_scan_time_end or old_mc.summary_scan_time)
+            != new_a_end
+            or old_mc.summary_random_step_seconds
+            != cfg.summary_random_step_seconds
+        ):
+            self.daemon.mail.reset_send_jitter(('afternoon',))
+        self._r_scan_time.set(cfg.summary_scan_time)
+        self._r_scan_end.set(new_a_end)
         self._m_pwd.set('')
         messagebox.showinfo('已保存', '邮箱与扫描规则设置已立即生效。', parent=self.root)
 
@@ -4038,6 +4438,205 @@ class MainWindow:
             lambda ok, res: self._m_test_status.set(
                 f'✅ {res}' if ok else f'❌ {res}'
             ),
+        )
+
+    # ================= 在线更新与 GitHub 点星 =================
+    def _copy_github_url(self) -> None:
+        try:
+            self.root.clipboard_clear()
+            self.root.clipboard_append(GITHUB_REPO_URL)
+            self._u_copy_hint.configure(
+                text='✅ 已复制链接，欢迎分享给朋友点星支持！',
+                text_color=C_SUCCESS_TEXT,
+            )
+        except Exception:
+            self._u_copy_hint.configure(
+                text=GITHUB_REPO_URL, text_color=C_MUTED
+            )
+
+    def _toggle_auto_check_update(self) -> None:
+        if hasattr(self.daemon, 'set_auto_check_update'):
+            self.daemon.set_auto_check_update(bool(self._u_auto_check.get()))
+
+    def _set_update_notes(self, text: str) -> None:
+        self._u_notes_box.configure(state='normal')
+        self._u_notes_box.delete('1.0', 'end')
+        self._u_notes_box.insert('1.0', text)
+        self._u_notes_box.configure(state='disabled')
+
+    def _maybe_auto_check_update(self) -> None:
+        """启动后在联网窗口内每日静默检查一次 GitHub 新版本（只提示不强制下载）。"""
+        if not hasattr(self.daemon, 'should_auto_check_update_today'):
+            return
+        if not self.daemon.should_auto_check_update_today():
+            return
+        if not self.daemon.adapter_up:
+            return
+        ok, _ = self.daemon.mail.is_network_time()
+        if not ok:
+            return
+        self._check_update_async(silent=True)
+
+    def _check_update_async(self, silent: bool = False) -> None:
+        if self._update_busy:
+            return
+        if not silent and not self._ensure_network_allowed('检查在线更新'):
+            return
+        self._update_busy = True
+        self._u_check_btn.configure(state='disabled')
+        if not silent:
+            self._u_status_lbl.configure(
+                text='正在连接 GitHub Releases 检查最新版本…',
+                text_color=C_PRIMARY,
+            )
+
+        def done(ok: bool, res: object) -> None:
+            self._update_busy = False
+            self._u_check_btn.configure(state='normal')
+            if not ok:
+                if not silent:
+                    self._u_status_lbl.configure(
+                        text=f'❌ 检查更新失败：{res}',
+                        text_color=C_DANGER_TEXT,
+                    )
+                return
+            if hasattr(self.daemon, 'mark_update_checked_today'):
+                self.daemon.mark_update_checked_today()
+            info = res
+            if not isinstance(info, UpdateInfo):
+                return
+            self._latest_update_info = info
+            if info.has_update:
+                size_mb = (
+                    f'（{info.asset_size / 1024 / 1024:.1f} MB）'
+                    if info.asset_size
+                    else ''
+                )
+                self._u_status_lbl.configure(
+                    text=(
+                        f'🎉 发现新版本 {info.tag_name}{size_mb}！'
+                        f'当前为 v{info.current_version}，点击下方可一键安全更新。'
+                    ),
+                    text_color=C_PRIMARY,
+                )
+                self._u_download_btn.configure(
+                    state='normal' if info.download_url else 'disabled'
+                )
+                self._sidebar_update_btn.configure(
+                    text=f'⬆️  发现新版 {info.tag_name}'
+                )
+                self._sidebar_update_btn.grid()
+                notes_text = (
+                    f'最新版本：{info.tag_name}\n'
+                    f'发布页面：{info.release_url}\n'
+                    f'{"─" * 44}\n'
+                    f'{info.notes or "暂无更新说明"}'
+                )
+                self._set_update_notes(notes_text)
+                if silent:
+                    self.daemon.notify(
+                        f'【AutoNetGuard】发现新版本 {info.tag_name}',
+                        '可在「系统设置 → 关于与更新」一键联网更新。',
+                    )
+            else:
+                self._u_download_btn.configure(state='disabled')
+                self._sidebar_update_btn.grid_remove()
+                if not silent:
+                    self._u_status_lbl.configure(
+                        text=f'✅ 当前已是最新版本（v{info.current_version}）。',
+                        text_color=C_SUCCESS_TEXT,
+                    )
+                    self._set_update_notes(
+                        f'当前版本 v{info.current_version} 已是最新（远程：{info.tag_name}）。\n\n'
+                        f'{info.notes or ""}'.strip()
+                    )
+
+        self._run_async(lambda: check_for_update(__version__), done)
+
+    def _download_and_apply_update(self) -> None:
+        info = self._latest_update_info
+        if info is None or not info.has_update:
+            messagebox.showinfo(
+                '暂无可用更新', '请先点击「立即检查更新」。', parent=self.root
+            )
+            return
+        if self._update_busy:
+            return
+        if not self._ensure_network_allowed('下载并安装更新'):
+            return
+        if not messagebox.askyesno(
+            '确认联网更新',
+            f'即将从 GitHub Releases 下载 AutoNetGuard {info.tag_name}，\n'
+            '完成 SHA-256 校验后自动替换当前程序并重启。\n\n'
+            '您的本地配置、定时计划与历史日报不会被覆盖。\n是否继续？',
+            parent=self.root,
+        ):
+            return
+
+        self._update_busy = True
+        self._u_check_btn.configure(state='disabled')
+        self._u_download_btn.configure(state='disabled')
+        self._u_progress.set(0)
+        self._u_progress.pack(fill='x', padx=16, pady=(0, 8))
+        self._u_status_lbl.configure(
+            text=f'正在下载 {info.tag_name} 并准备 SHA-256 校验…',
+            text_color=C_PRIMARY,
+        )
+
+        def on_progress(done_bytes: int, total_bytes: int) -> None:
+            def _ui() -> None:
+                if total_bytes > 0:
+                    ratio = min(1.0, done_bytes / total_bytes)
+                    self._u_progress.set(ratio)
+                    self._u_status_lbl.configure(
+                        text=(
+                            f'正在下载 {info.tag_name}：'
+                            f'{done_bytes / 1024 / 1024:.1f} / '
+                            f'{total_bytes / 1024 / 1024:.1f} MB'
+                            f'（{int(ratio * 100)}%）'
+                        )
+                    )
+                else:
+                    self._u_status_lbl.configure(
+                        text=f'正在下载 {info.tag_name}：{done_bytes / 1024 / 1024:.1f} MB…'
+                    )
+
+            self.root.after(0, _ui)
+
+        def done(ok: bool, res: object) -> None:
+            self._update_busy = False
+            self._u_check_btn.configure(state='normal')
+            if not ok:
+                self._u_progress.pack_forget()
+                self._u_download_btn.configure(state='normal')
+                self._u_status_lbl.configure(
+                    text=f'❌ 更新失败：{res}', text_color=C_DANGER_TEXT
+                )
+                return
+            downloaded_path = res
+            self._u_progress.set(1.0)
+            self._u_status_lbl.configure(
+                text='✅ 下载并校验 SHA-256 通过，正在启动更新器重启…',
+                text_color=C_SUCCESS_TEXT,
+            )
+            try:
+                launch_windows_updater(downloaded_path)  # type: ignore[arg-type]
+            except Exception as exc:
+                self._u_download_btn.configure(state='normal')
+                self._u_status_lbl.configure(
+                    text=f'⚠️ 已下载并校验通过：{exc}',
+                    text_color=C_WARN_TEXT,
+                )
+                messagebox.showinfo(
+                    '安装包已就绪',
+                    f'{exc}\n\n已校验安装包保存在：\n{downloaded_path}',
+                    parent=self.root,
+                )
+                return
+            self.root.after(300, self.daemon.on_exit)
+
+        self._run_async(
+            lambda: download_update(info, progress_cb=on_progress), done
         )
 
 

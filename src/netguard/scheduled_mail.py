@@ -24,7 +24,12 @@ from .paths import MAIL_SCHEDULE_FILE
 from .secret_store import decode_from_storage, encode_for_storage
 
 DEFAULT_MORNING = '08:00'
+DEFAULT_MORNING_END = ''
 DEFAULT_AFTERNOON = '18:30'
+DEFAULT_AFTERNOON_END = ''
+DEFAULT_RANDOM_STEP_SECONDS = 60
+MIN_RANDOM_STEP_SECONDS = 1
+MAX_RANDOM_STEP_SECONDS = 3600
 DEFAULT_DAYS_AHEAD = 14
 MAX_DAYS_AHEAD = 60
 GRACE_HOURS = 6
@@ -63,20 +68,48 @@ class ScheduleSettings:
     morning_time: str = DEFAULT_MORNING
     afternoon_time: str = DEFAULT_AFTERNOON
     days_ahead: int = DEFAULT_DAYS_AHEAD
+    morning_time_end: str = DEFAULT_MORNING_END
+    morning_step_seconds: int = DEFAULT_RANDOM_STEP_SECONDS
+    afternoon_time_end: str = DEFAULT_AFTERNOON_END
+    afternoon_step_seconds: int = DEFAULT_RANDOM_STEP_SECONDS
+
+    @staticmethod
+    def _clean_step(value: object) -> int:
+        try:
+            step = int(value)
+        except (TypeError, ValueError):
+            step = DEFAULT_RANDOM_STEP_SECONDS
+        return max(
+            MIN_RANDOM_STEP_SECONDS, min(MAX_RANDOM_STEP_SECONDS, step)
+        )
+
+    @staticmethod
+    def _clean_end(start: str, raw_end: object) -> str:
+        text = str(raw_end or '').strip()
+        if not text:
+            return start
+        end = normalize_hhmm(text, start)
+        return end if end >= start else start
 
     def normalized(self) -> 'ScheduleSettings':
         try:
             days = int(self.days_ahead)
         except (TypeError, ValueError):
             days = DEFAULT_DAYS_AHEAD
+        m_start = normalize_hhmm(self.morning_time, DEFAULT_MORNING)
+        a_start = normalize_hhmm(self.afternoon_time, DEFAULT_AFTERNOON)
         return ScheduleSettings(
-            morning_time=normalize_hhmm(
-                self.morning_time, DEFAULT_MORNING
-            ),
-            afternoon_time=normalize_hhmm(
-                self.afternoon_time, DEFAULT_AFTERNOON
-            ),
+            morning_time=m_start,
+            afternoon_time=a_start,
             days_ahead=max(1, min(MAX_DAYS_AHEAD, days)),
+            morning_time_end=self._clean_end(m_start, self.morning_time_end),
+            morning_step_seconds=self._clean_step(self.morning_step_seconds),
+            afternoon_time_end=self._clean_end(
+                a_start, self.afternoon_time_end
+            ),
+            afternoon_step_seconds=self._clean_step(
+                self.afternoon_step_seconds
+            ),
         )
 
     def time_for(self, slot: str) -> str:
@@ -85,6 +118,22 @@ class ScheduleSettings:
         if slot == 'afternoon':
             return self.afternoon_time
         return ''
+
+    def end_time_for(self, slot: str) -> str:
+        if slot == 'morning':
+            return self._clean_end(self.morning_time, self.morning_time_end)
+        if slot == 'afternoon':
+            return self._clean_end(
+                self.afternoon_time, self.afternoon_time_end
+            )
+        return ''
+
+    def step_for(self, slot: str) -> int:
+        if slot == 'morning':
+            return self._clean_step(self.morning_step_seconds)
+        if slot == 'afternoon':
+            return self._clean_step(self.afternoon_step_seconds)
+        return DEFAULT_RANDOM_STEP_SECONDS
 
 
 @dataclass
@@ -214,6 +263,18 @@ class ScheduleStore:
                 ),
                 days_ahead=raw_settings.get('days_ahead')
                 or DEFAULT_DAYS_AHEAD,
+                morning_time_end=str(
+                    raw_settings.get('morning_time_end') or ''
+                ),
+                morning_step_seconds=raw_settings.get(
+                    'morning_step_seconds', DEFAULT_RANDOM_STEP_SECONDS
+                ),
+                afternoon_time_end=str(
+                    raw_settings.get('afternoon_time_end') or ''
+                ),
+                afternoon_step_seconds=raw_settings.get(
+                    'afternoon_step_seconds', DEFAULT_RANDOM_STEP_SECONDS
+                ),
             ).normalized()
 
         raw_items = data.get('items')
@@ -411,7 +472,12 @@ class ScheduleStore:
 
 __all__ = [
     'DEFAULT_MORNING',
+    'DEFAULT_MORNING_END',
     'DEFAULT_AFTERNOON',
+    'DEFAULT_AFTERNOON_END',
+    'DEFAULT_RANDOM_STEP_SECONDS',
+    'MIN_RANDOM_STEP_SECONDS',
+    'MAX_RANDOM_STEP_SECONDS',
     'DEFAULT_DAYS_AHEAD',
     'MAX_DAYS_AHEAD',
     'GRACE_HOURS',

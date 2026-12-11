@@ -112,12 +112,12 @@ AutoNetGuard 最初只是一个「每晚定时禁用网卡」的单文件小脚�
   - 快捷范围勾选改为作用于当前查询结果的全部页，避免分页后只能勾选当前页。
 
 ### 问题 12：工时系统不点「筛选」就不会发日志邮件，晚报扫描无草稿可扫
-- **现象**：在工时系统填写工作日志后并不会自动发邮件，必须打开公司苏打（Soda）工作台 `https://<公司工作台地址>/workbench/apps` 手动点击「筛选」，机器人才把当日日志发到本人邮箱；否则 AutoNetGuard 傍晚 3 次扫描全部落空。
+- **现象**：在工时系统填写工作日志后并不会自动发邮件，必须打开自定义低代码工作台 `https://<公司工作台地址>/workbench/apps` 手动点击「筛选」，机器人才把当日日志发到本人邮箱；否则 AutoNetGuard 傍晚 3 次扫描全部落空。
 - **接口逆向结论**（[workbench.py](src/netguard/workbench.py)）：
-  1. `GET /lowcode-service/v1/user/code` 返回验证码 SVG，**同时把 4 位验证码明文放在 `text` 字段**（平台自身的安全缺陷，已在交接文档记录）；
-  2. 登录 `POST /lowcode-service/v1/user/login`，密码需 AES-128-CBC 加密（key=iv=`1234567890000000`，Hex 输出）；
-  3. 鉴权头为 `Authorization: Bearer <token>`、`User-ID`、`timestamp`、`X-Signature = md5(timestamp + "sodalowcode" + userId)`；**服务端对 timestamp 做一次性校验，每个请求必须重新生成签名头**（复用会导致第二个请求被 400 拒绝）；
-  4. 触发接口 `POST /lowcode-service/v1/app/{appId}/dash/queryDashViewData`，请求体带 `time__dynParam`（本地当天 00:00–次日 00:00 的 UTC ISO）与 `email__dynParam`（本人邮箱），后端数据源 `get_people_work_log` 执行发信；
+  1. `GET <API_PREFIX>/user/code` 返回验证码 SVG，**同时把 4 位验证码明文放在 `text` 字段**（平台自身的安全缺陷，已在交接文档记录）；
+  2. 登录 `POST <API_PREFIX>/user/login`，密码需 AES-128-CBC 加密（key=iv=`<YOUR_16BYTE_KEY>`，Hex 输出）；
+  3. 鉴权头为 `Authorization: Bearer <token>`、`User-ID`、`timestamp`、`X-Signature = md5(timestamp + "<YOUR_SIGN_SALT>" + userId)`；**服务端对 timestamp 做一次性校验，每个请求必须重新生成签名头**（复用会导致第二个请求被 400 拒绝）；
+  4. 触发接口 `POST <API_PREFIX>/app/{appId}/dash/queryDashViewData`，请求体带 `time__dynParam`（本地当天 00:00–次日 00:00 的 UTC ISO）与 `email__dynParam`（本人邮箱），后端数据源 `<YOUR_WORK_LOG_DATASOURCE>` 执行发信；
   5. 网关会拒绝 `python-requests`/`urllib` 的部分默认头组合，最终改用 `http.client` 精确控制请求头并模拟浏览器 UA。
 - **解决方案**：
   - 新增 `netguard/workbench.py`：自动完成验证码登录 → 查应用/菜单/数据表 → 构造与前端「筛选」完全一致的请求；
@@ -150,13 +150,13 @@ AutoNetGuard 最初只是一个「每晚定时禁用网卡」的单文件小脚�
 
 ### 问题 15：本地目录权限过宽、工作台 TLS 不校验、静态数据明文等安全隐患
 - **现象与风险**：
-  1. `D:\ACE`、`D:\ACE\AutoNetGuard` 原为 `Authenticated Users:(M)`，任何本机登录用户可替换 exe/篡改 `mail.ini`（程序以管理员运行，存在本地提权与凭据窃取风险）；
+  1. `<部署根目录>`、`<部署目录>` 原为 `Authenticated Users:(M)`，任何本机登录用户可替换 exe/篡改 `mail.ini`（程序以管理员运行，存在本地提权与凭据窃取风险）；
   2. 工作台使用 `ssl._create_unverified_context()`，且允许 `http://`，内网中间人可截获工作台密码/token；
   3. 工作台密码错误时会每 3 分钟重试到触发窗口结束，可能触发公司账号锁定；
   4. `report_history.json`、`scheduled_mails.json` 正文与收件人明文落盘，日志包含完整领导收件人列表；
   5. SMTP/IMAP 允许 `none` 明文模式；远程控制 token 明文保存且允许空 token。
 - **解决方案**（v2.2.7）：
-  - **ACL 收紧**：`D:\ACE`、`D:\ACE\AutoNetGuard`、`D:\AutoNetGuard` 改为仅 Administrators/SYSTEM，修改前已备份 ACL；
+  - **ACL 收紧**：`<部署根目录>`、`<部署目录>`、`D:\AutoNetGuard` 改为仅 Administrators/SYSTEM，修改前已备份 ACL；
   - **工作台 HTTPS + 证书固定**：强制 https；支持在设置页一键获取服务器证书 SHA-256 指纹并持久化，每次请求先校验证书指纹再发送账号密码；无指纹时必须通过系统信任链；
   - **认证失败上限**：区分认证失败与网络失败，连续 3 次认证失败当天停止重试，成功登录清零；
   - **静态数据加密**：新增 `secret_store.py`，历史日报与定时邮件 JSON 使用 DPAPI 整文件加密（兼容旧明文，首次保存自动迁移）；提供 `tools/decrypt_local_data.py` 用于回滚/排查；
@@ -259,7 +259,7 @@ D:\AutoNetGuard\
 │     ├─ mail.py                 # SMTP/IMAP、DPAPI、每日限发1次硬锁、3次扫描、已发送同步
 │     ├─ secret_store.py         # DPAPI 加解密与敏感 JSON 文件落盘辅助
 │     ├─ work_summary.py         # 草稿 HTML 解析、段落剔除、质量校验、3次时间计算
-│     ├─ workbench.py            # 苏打工作台日志机器人自动触发（验证码登录/签名/筛选）
+│     ├─ workbench.py            # 低代码工作台日志机器人自动触发（验证码登录/签名/筛选）
 │     ├─ scheduled_mail.py       # 定时计划数据模型与加密 JSON 持久化
 │     ├─ report_history.py       # 历史日报归档与「已发送」清洗分类
 │     ├─ alerts.py               # 右下角常驻不自动关闭提醒弹窗
@@ -289,7 +289,7 @@ D:\AutoNetGuard\
 
 ## 4. 运行目录数据文件契约
 
-实际部署目录（例如 `D:\ACE\AutoNetGuard`）下自动维护以下本地文件，**升级部署时切勿覆盖，且严禁提交至 Git**：
+实际部署目录（例如 `<部署目录>`）下自动维护以下本地文件，**升级部署时切勿覆盖，且严禁提交至 Git**：
 
 | 文件 | 作用 |
 | --- | --- |
@@ -340,18 +340,18 @@ Copy-Item -Force dist\AutoNetGuard.exe AutoNetGuard.exe
 ```powershell
 # 1. 停止旧进程
 Get-Process -Name AutoNetGuard -ErrorAction SilentlyContinue |
-  Where-Object { $_.Path -eq 'D:\ACE\AutoNetGuard\AutoNetGuard.exe' } |
+  Where-Object { $_.Path -eq '<部署目录>\AutoNetGuard.exe' } |
   ForEach-Object { Stop-Process -Id $_.Id -Force }
 
 # 2. 仅覆盖程序与源码（绝不覆盖 *.ini / *.json / *.log）
-Copy-Item -Force 'D:\AutoNetGuard\AutoNetGuard.exe' 'D:\ACE\AutoNetGuard\AutoNetGuard.exe'
-Copy-Item -Force 'D:\AutoNetGuard\src\auto_net_guard.py' 'D:\ACE\AutoNetGuard\src\auto_net_guard.py'
-Copy-Item -Recurse -Force 'D:\AutoNetGuard\src\netguard' 'D:\ACE\AutoNetGuard\src\'
+Copy-Item -Force 'D:\AutoNetGuard\AutoNetGuard.exe' '<部署目录>\AutoNetGuard.exe'
+Copy-Item -Force 'D:\AutoNetGuard\src\auto_net_guard.py' '<部署目录>\src\auto_net_guard.py'
+Copy-Item -Recurse -Force 'D:\AutoNetGuard\src\netguard' '<部署目录>\src\'
 
 # 3. 独立交互会话启动（加 --show 可立即展示主界面）
 Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{
-  CommandLine = '"D:\ACE\AutoNetGuard\AutoNetGuard.exe" --show'
-  CurrentDirectory = 'D:\ACE\AutoNetGuard'
+  CommandLine = '"<部署目录>\AutoNetGuard.exe" --show'
+  CurrentDirectory = '<部署目录>'
 }
 ```
 

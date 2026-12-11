@@ -22,8 +22,8 @@ AutoNetGuard 是一个 Windows 桌面托盘工具，核心能力：
 | 项目 | 位置 |
 | --- | --- |
 | Git 仓库 | `D:\AutoNetGuard`（`git@github.com:zfstorm/AutoNetGuard.git`，`main`） |
-| 实际运行目录 | `D:\ACE\AutoNetGuard` |
-| 运行程序 | `D:\ACE\AutoNetGuard\AutoNetGuard.exe` |
+| 实际运行目录 | `<部署目录>` |
+| 运行程序 | `<部署目录>\AutoNetGuard.exe` |
 | 源码入口 | `src\auto_net_guard.py` |
 | 数据目录 | 与 exe 同目录（源码运行时为仓库根目录） |
 
@@ -38,7 +38,7 @@ src/netguard/
 ├─ daemon.py           核心守护：网卡、定时、邮件线程调度
 ├─ mail.py             SMTP/IMAP、硬锁、3 次扫描、工作台触发调度、联网窗口
 ├─ work_summary.py     草稿 HTML 解析、段落剔除、质量校验、扫描时间计算
-├─ workbench.py        苏打工作台登录/签名/触发「筛选」
+├─ workbench.py        低代码工作台登录/签名/触发「筛选」
 ├─ scheduled_mail.py   定时计划模型与加密持久化
 ├─ report_history.py   历史日报归档、IMAP 已发送清洗、日期校正
 ├─ secret_store.py     DPAPI 加解密与敏感 JSON 落盘
@@ -114,14 +114,14 @@ Get-Process -Name AutoNetGuard -ErrorAction SilentlyContinue |
 Start-Sleep -Seconds 4
 
 # 2. 仅覆盖程序与源码，绝不覆盖 *.ini / *.json / *.log
-Copy-Item -Force 'D:\AutoNetGuard\AutoNetGuard.exe' 'D:\ACE\AutoNetGuard\AutoNetGuard.exe'
-Copy-Item -Force 'D:\AutoNetGuard\src\auto_net_guard.py' 'D:\ACE\AutoNetGuard\src\auto_net_guard.py'
-Copy-Item -Recurse -Force 'D:\AutoNetGuard\src\netguard' 'D:\ACE\AutoNetGuard\src\'
+Copy-Item -Force 'D:\AutoNetGuard\AutoNetGuard.exe' '<部署目录>\AutoNetGuard.exe'
+Copy-Item -Force 'D:\AutoNetGuard\src\auto_net_guard.py' '<部署目录>\src\auto_net_guard.py'
+Copy-Item -Recurse -Force 'D:\AutoNetGuard\src\netguard' '<部署目录>\src\'
 
 # 3. 在交互会话 SessionId=1 启动
 Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{
-  CommandLine = '"D:\ACE\AutoNetGuard\AutoNetGuard.exe" --show'
-  CurrentDirectory = 'D:\ACE\AutoNetGuard'
+  CommandLine = '"<部署目录>\AutoNetGuard.exe" --show'
+  CurrentDirectory = '<部署目录>'
 }
 ```
 
@@ -195,8 +195,8 @@ Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{
 | 邮箱授权码轮换 | 邮箱网页端重新生成客户端专用密码 → 系统设置更新 → 发送测试邮件给自己 |
 | 历史同步只到近 30 天 | 邮箱网页端「客户端设置 → 收取选项」改为「全部」→ 历史日报页重新同步 |
 | 节假日维护 | 2028 年后在 `workdays.py` 追加 `CN_HOLIDAYS` / `CN_WORKDAYS_OVERRIDE`，或在设置页填自定义休假/加班 |
-| 日志排查 | `D:\ACE\AutoNetGuard\guard.log`，每行带时间戳，保留 30 天 |
-| 回滚旧版本 | 先运行 `python tools/decrypt_local_data.py "D:\ACE\AutoNetGuard"` 解密历史/定时数据，再替换旧 exe/源码 |
+| 日志排查 | `<部署目录>\guard.log`，每行带时间戳，保留 30 天 |
+| 回滚旧版本 | 先运行 `python tools/decrypt_local_data.py "<部署目录>"` 解密历史/定时数据，再替换旧 exe/源码 |
 | ACL 回滚 | 见 [SECURITY.md](SECURITY.md) 的 `icacls /restore` 命令 |
 
 ---

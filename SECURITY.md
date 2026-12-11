@@ -92,8 +92,8 @@ AutoNetGuard 是运行在个人 Windows 电脑上的本地托盘程序，主要�
 已收紧为仅 `Administrators` 与 `SYSTEM` 完全控制：
 
 ```powershell
-icacls "D:\ACE" /inheritance:r /grant:r "BUILTIN\Administrators:(OI)(CI)F" "NT AUTHORITY\SYSTEM:(OI)(CI)F"
-icacls "D:\ACE\AutoNetGuard" /inheritance:r /grant:r "BUILTIN\Administrators:(OI)(CI)F" "NT AUTHORITY\SYSTEM:(OI)(CI)F"
+icacls "<部署根目录>" /inheritance:r /grant:r "BUILTIN\Administrators:(OI)(CI)F" "NT AUTHORITY\SYSTEM:(OI)(CI)F"
+icacls "<部署目录>" /inheritance:r /grant:r "BUILTIN\Administrators:(OI)(CI)F" "NT AUTHORITY\SYSTEM:(OI)(CI)F"
 icacls "D:\AutoNetGuard" /inheritance:r /grant:r "BUILTIN\Administrators:(OI)(CI)F" "NT AUTHORITY\SYSTEM:(OI)(CI)F"
 ```
 
@@ -104,8 +104,8 @@ icacls "D:\AutoNetGuard" /inheritance:r /grant:r "BUILTIN\Administrators:(OI)(CI
 - 修改前已用 `icacls /save` 备份 ACL 到 `%TEMP%`，回滚命令：
 
 ```powershell
-icacls "D:\ACE" /restore "$env:TEMP\ace_acl.txt"
-icacls "D:\ACE\AutoNetGuard" /restore "$env:TEMP\ace_autonetguard_acl.txt"
+icacls "<部署根目录>" /restore "$env:TEMP\ace_acl.txt"
+icacls "<部署目录>" /restore "$env:TEMP\ace_autonetguard_acl.txt"
 icacls "D:\AutoNetGuard" /restore "$env:TEMP\repo_acl.txt"
 ```
 
@@ -131,7 +131,7 @@ icacls "D:\AutoNetGuard" /restore "$env:TEMP\repo_acl.txt"
 
 - 程序回滚：恢复上一版本 exe 与源码即可；注意 v2.2.7 起 `report_history.json` / `scheduled_mails.json` 已加密，旧版本无法直接读取。如需回滚，先运行：
   ```powershell
-  python tools/decrypt_local_data.py "D:\ACE\AutoNetGuard"
+  python tools/decrypt_local_data.py "<部署目录>"
   ```
   该脚本会把加密文件临时解密为明文（生成 `.enc.bak` 备份），之后旧版本可读取；确认不再需要旧版本后请删除明文。
 - ACL 回滚：见 2.9 的 `icacls /restore` 命令。

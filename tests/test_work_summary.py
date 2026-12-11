@@ -30,7 +30,11 @@ from netguard.report_history import (
     ReportHistoryStore,
     classify_sent_report,
 )
-from netguard.scheduled_mail import ScheduledMail, ScheduleStore
+from netguard.scheduled_mail import (
+    ScheduledMail,
+    ScheduleSettings,
+    ScheduleStore,
+)
 from netguard.work_summary import (
     ExtractedSummary,
     compute_summary_scan_schedule,
@@ -73,7 +77,7 @@ class TestWorkSummaryAndSafetyLocks(unittest.TestCase):
         # 默认固定为 0 偏移，避免随机发送时间影响既有时间断言；
         # 随机偏移相关测试会在方法内覆盖该 patch。
         self._jitter_patcher = patch(
-            'netguard.mail._random_send_offset_seconds',
+            'netguard.mail._random_range_offset_seconds',
             return_value=0,
         )
         self._jitter_patcher.start()
@@ -780,7 +784,7 @@ class TestWorkSummaryAndSafetyLocks(unittest.TestCase):
             )
 
     def test_daily_send_jitter_is_fixed_and_applied(self) -> None:
-        """每日随机偏移在 ±5 分钟内、当天固定，并叠加到首次扫描时间。"""
+        """早晚报各自在起止范围内按整数步长随机、当天固定，修改范围/步长后自动重算。"""
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             cfg_path = root / 'mail.ini'
@@ -791,40 +795,76 @@ class TestWorkSummaryAndSafetyLocks(unittest.TestCase):
                 smtp_username='me@example.com',
                 mail_to='team@example.com',
                 summary_enabled=True,
-                summary_scan_time='18:30',
+                summary_scan_time='18:20',
+                summary_scan_time_end='18:40',
+                summary_random_step_seconds=120,
             )
             save_mail_config(cfg, cfg_path)
             store = ScheduleStore(sched_path)
+            store.update_settings(
+                ScheduleSettings(
+                    morning_time='07:50',
+                    morning_time_end='08:10',
+                    morning_step_seconds=60,
+                    afternoon_time='18:20',
+                    afternoon_time_end='18:40',
+                    afternoon_step_seconds=120,
+                )
+            )
             svc = MailService(_DummyDaemon(), cfg_path, state_path, store)
 
             with patch(
-                'netguard.mail._random_send_offset_seconds',
-                return_value=180,
+                'netguard.mail._random_range_offset_seconds',
+                side_effect=[120, 360],
             ):
+                # 早报 07:50 + 120s = 07:52；晚报 18:20 + 360s = 18:26
                 self.assertEqual(
-                    svc._daily_jitter('2026-12-02', 'morning'), 180
+                    svc._daily_jitter('2026-12-02', 'morning'), 120
                 )
                 slots = svc._summary_scan_schedule(
                     cfg, dt.date(2026, 12, 2)
                 )
-            self.assertEqual(slots[0][1].strftime('%H:%M'), '18:33')
-            self.assertEqual(slots[1][1].strftime('%H:%M'), '18:43')
+            self.assertEqual(slots[0][1].strftime('%H:%M'), '18:26')
+            self.assertEqual(slots[1][1].strftime('%H:%M'), '18:36')
 
             # 同一天重新加载仍使用已持久化的偏移，不会重新随机
             reloaded = MailService(
                 _DummyDaemon(), cfg_path, state_path, store
             )
             with patch(
-                'netguard.mail._random_send_offset_seconds',
-                return_value=-240,
+                'netguard.mail._random_range_offset_seconds',
+                return_value=600,
             ) as mocked:
                 self.assertEqual(
-                    reloaded._daily_jitter('2026-12-02', 'morning'), 180
+                    reloaded._daily_jitter('2026-12-02', 'morning'), 120
+                )
+                self.assertEqual(
+                    reloaded._daily_jitter('2026-12-02', 'afternoon'), 360
                 )
                 mocked.assert_not_called()
 
+            # 步长改成 180 秒后，原 120 秒不再是 180 的整数倍，自动重新生成
+            store.update_settings(
+                ScheduleSettings(
+                    morning_time='07:50',
+                    morning_time_end='08:10',
+                    morning_step_seconds=180,
+                    afternoon_time='18:20',
+                    afternoon_time_end='18:40',
+                    afternoon_step_seconds=120,
+                )
+            )
+            with patch(
+                'netguard.mail._random_range_offset_seconds',
+                return_value=540,
+            ) as mocked:
+                self.assertEqual(
+                    reloaded._daily_jitter('2026-12-02', 'morning'), 540
+                )
+                mocked.assert_called_once()
+
     def test_scheduled_send_honors_daily_jitter(self) -> None:
-        """早报实际发送时间 = 设定时间 + 当天固定随机偏移。"""
+        """早报实际发送时间 = 范围起始时间 + 当天步长对齐的随机偏移。"""
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             cfg_path = root / 'mail.ini'
@@ -837,12 +877,19 @@ class TestWorkSummaryAndSafetyLocks(unittest.TestCase):
             )
             save_mail_config(cfg, cfg_path)
             store = ScheduleStore(sched_path)
+            store.update_settings(
+                ScheduleSettings(
+                    morning_time='07:50',
+                    morning_time_end='08:10',
+                    morning_step_seconds=60,
+                )
+            )
             svc = MailService(_DummyDaemon(), cfg_path, state_path, store)
             item = ScheduledMail(
                 id='2026-12-02|morning',
                 date='2026-12-02',
                 slot='morning',
-                scheduled_at='2026-12-02 08:00',
+                scheduled_at='2026-12-02 07:50',
                 to='team@example.com',
                 subject='工作计划[2026-12-02]',
                 body='项目名称：示例项目\n一、主题：\n    1、今日计划',
@@ -851,24 +898,24 @@ class TestWorkSummaryAndSafetyLocks(unittest.TestCase):
             store.upsert(item)
 
             with patch(
-                'netguard.mail._random_send_offset_seconds',
-                return_value=180,
+                'netguard.mail._random_range_offset_seconds',
+                return_value=120,
             ), patch.object(
                 svc,
                 'send_scheduled_item_strict',
                 return_value=(True, 'ok'),
             ) as mocked:
                 svc._process_scheduled(
-                    cfg, now=dt.datetime(2026, 12, 2, 8, 2)
+                    cfg, now=dt.datetime(2026, 12, 2, 7, 51)
                 )
                 mocked.assert_not_called()
                 svc._process_scheduled(
-                    cfg, now=dt.datetime(2026, 12, 2, 8, 3)
+                    cfg, now=dt.datetime(2026, 12, 2, 7, 52)
                 )
                 mocked.assert_called_once()
 
-    def test_scheduled_send_honors_negative_jitter(self) -> None:
-        """负偏移时实际发送早于设定时间。"""
+    def test_same_start_and_end_sends_exact_time(self) -> None:
+        """起止时间相同时偏移固定为 0，准点发送。"""
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             cfg_path = root / 'mail.ini'
@@ -881,6 +928,13 @@ class TestWorkSummaryAndSafetyLocks(unittest.TestCase):
             )
             save_mail_config(cfg, cfg_path)
             store = ScheduleStore(sched_path)
+            store.update_settings(
+                ScheduleSettings(
+                    morning_time='08:00',
+                    morning_time_end='08:00',
+                    morning_step_seconds=60,
+                )
+            )
             svc = MailService(_DummyDaemon(), cfg_path, state_path, store)
             item = ScheduledMail(
                 id='2026-12-03|morning',
@@ -894,20 +948,17 @@ class TestWorkSummaryAndSafetyLocks(unittest.TestCase):
             )
             store.upsert(item)
 
-            with patch(
-                'netguard.mail._random_send_offset_seconds',
-                return_value=-180,
-            ), patch.object(
+            with patch.object(
                 svc,
                 'send_scheduled_item_strict',
                 return_value=(True, 'ok'),
             ) as mocked:
                 svc._process_scheduled(
-                    cfg, now=dt.datetime(2026, 12, 3, 7, 56)
+                    cfg, now=dt.datetime(2026, 12, 3, 7, 59, 59)
                 )
                 mocked.assert_not_called()
                 svc._process_scheduled(
-                    cfg, now=dt.datetime(2026, 12, 3, 7, 57)
+                    cfg, now=dt.datetime(2026, 12, 3, 8, 0, 0)
                 )
                 mocked.assert_called_once()
 
@@ -922,28 +973,29 @@ class TestWorkSummaryAndSafetyLocks(unittest.TestCase):
                 smtp_enabled=True,
                 smtp_username='me@example.com',
                 mail_to='team@example.com',
+                summary_scan_time='23:50',
+                summary_scan_time_end='23:59',
+                summary_random_step_seconds=60,
             )
             save_mail_config(cfg, cfg_path)
+            store = ScheduleStore(sched_path)
+            store.update_settings(
+                ScheduleSettings(
+                    morning_time='00:00',
+                    morning_time_end='00:10',
+                    morning_step_seconds=60,
+                    afternoon_time='23:50',
+                    afternoon_time_end='23:59',
+                    afternoon_step_seconds=60,
+                )
+            )
             svc = MailService(
-                _DummyDaemon(),
-                cfg_path,
-                state_path,
-                ScheduleStore(sched_path),
+                _DummyDaemon(), cfg_path, state_path, store
             )
             svc.state.send_jitter['2026-12-02'] = {
-                'morning': -300,
-                'afternoon': 300,
+                'morning': 0,
+                'afternoon': 540,
             }
-            early = ScheduledMail(
-                id='2026-12-02|morning',
-                date='2026-12-02',
-                slot='morning',
-                scheduled_at='2026-12-02 00:02',
-                to='team@example.com',
-                subject='工作计划[2026-12-02]',
-                body='项目名称：示例项目\n一、主题：\n    1、今日计划',
-                status='pending',
-            )
             late = ScheduledMail(
                 id='2026-12-02|afternoon',
                 date='2026-12-02',
@@ -953,10 +1005,6 @@ class TestWorkSummaryAndSafetyLocks(unittest.TestCase):
                 subject='工作总结[2026-12-02]',
                 body='项目名称：示例项目\n一、主题：\n    1、今日总结',
                 status='pending',
-            )
-            self.assertEqual(
-                svc._effective_send_moment(early),
-                dt.datetime(2026, 12, 2, 0, 0, 0),
             )
             self.assertEqual(
                 svc._effective_send_moment(late),
@@ -974,25 +1022,44 @@ class TestWorkSummaryAndSafetyLocks(unittest.TestCase):
                 smtp_username='me@example.com',
                 mail_to='team@example.com',
                 summary_enabled=True,
-                summary_scan_time='18:30',
+                summary_scan_time='18:20',
+                summary_scan_time_end='18:40',
+                summary_random_step_seconds=120,
             )
             save_mail_config(cfg, cfg_path)
+            store = ScheduleStore(sched_path)
+            store.update_settings(
+                ScheduleSettings(
+                    morning_time='07:50',
+                    morning_time_end='08:10',
+                    morning_step_seconds=60,
+                    afternoon_time='18:20',
+                    afternoon_time_end='18:40',
+                    afternoon_step_seconds=120,
+                )
+            )
             svc = MailService(
-                _DummyDaemon(),
-                cfg_path,
-                state_path,
-                ScheduleStore(sched_path),
+                _DummyDaemon(), cfg_path, state_path, store
             )
             today_str = dt.date.today().isoformat()
             svc.state.send_jitter[today_str] = {
                 'morning': 120,
-                'afternoon': -120,
+                'afternoon': 240,
             }
             info = svc.get_today_send_times()
             self.assertEqual(info['morning_offset'], 120)
-            self.assertEqual(info['afternoon_offset'], -120)
+            self.assertEqual(info['afternoon_offset'], 240)
+            self.assertEqual(info['morning_start'], '07:50')
+            self.assertEqual(info['morning_end'], '08:10')
+            self.assertEqual(info['morning_step'], 60)
+            self.assertEqual(info['afternoon_start'], '18:20')
+            self.assertEqual(info['afternoon_end'], '18:40')
+            self.assertEqual(info['afternoon_step'], 120)
             self.assertEqual(
-                info['first_afternoon'].strftime('%H:%M'), '18:28'
+                info['first_morning'].strftime('%H:%M'), '07:52'
+            )
+            self.assertEqual(
+                info['first_afternoon'].strftime('%H:%M'), '18:24'
             )
 
     def test_network_window_and_time_guard(self) -> None:
@@ -1041,8 +1108,12 @@ class TestWorkSummaryAndSafetyLocks(unittest.TestCase):
                 enable_time='07:30',
                 disable_enabled=True,
                 disable_time='19:30',
-                morning_time='08:00',
-                scan_time='18:30',
+                morning_time='07:50',
+                morning_time_end='08:10',
+                morning_step_seconds=60,
+                scan_time='18:25',
+                scan_time_end='18:35',
+                scan_step_seconds=60,
                 retry_minutes=10,
                 workbench_minutes=2,
                 before_disable_minutes=10,
@@ -1055,6 +1126,23 @@ class TestWorkSummaryAndSafetyLocks(unittest.TestCase):
                 ),
             )
             self.assertIn(
+                '不能早于开始时间',
+                svc.validate_online_schedule(
+                    **dict(base, morning_time='08:10', morning_time_end='07:50')
+                ),
+            )
+            self.assertIn(
+                '大于早报时间范围跨度',
+                svc.validate_online_schedule(
+                    **dict(
+                        base,
+                        morning_time='08:00',
+                        morning_time_end='08:01',
+                        morning_step_seconds=120,
+                    )
+                ),
+            )
+            self.assertIn(
                 '晚报扫描',
                 svc.validate_online_schedule(
                     **dict(base, scan_time='07:30')
@@ -1063,7 +1151,7 @@ class TestWorkSummaryAndSafetyLocks(unittest.TestCase):
             self.assertIn(
                 '第二次扫描',
                 svc.validate_online_schedule(
-                    **dict(base, disable_time='18:35')
+                    **dict(base, disable_time='18:45')
                 ),
             )
 
@@ -1115,7 +1203,9 @@ class TestWorkSummaryAndSafetyLocks(unittest.TestCase):
                 smtp_username='me@example.com',
                 mail_to='team@example.com',
                 summary_enabled=True,
-                summary_scan_time='07:40',
+                summary_scan_time='07:35',
+                summary_scan_time_end='07:45',
+                summary_random_step_seconds=60,
                 workbench_enabled=True,
                 workbench_trigger_minutes=2,
             )
@@ -1128,12 +1218,12 @@ class TestWorkSummaryAndSafetyLocks(unittest.TestCase):
             )
             svc.state.send_jitter['2026-12-02'] = {
                 'morning': 0,
-                'afternoon': -300,
+                'afternoon': 0,
             }
             slots = svc._summary_scan_schedule(
                 cfg, dt.date(2026, 12, 2)
             )
-            # 07:40 - 5 分钟随机偏移 = 07:35；开网 07:30 + 5 分钟 = 07:35，
+            # 07:35 落在开网 07:30 + 5 分钟 = 07:35，
             # 再预留 2 分钟工作台触发 → 首次扫描最早 07:37
             self.assertEqual(slots[0][1].strftime('%H:%M'), '07:37')
 
@@ -1149,18 +1239,25 @@ class TestWorkSummaryAndSafetyLocks(unittest.TestCase):
             )
             save_mail_config(cfg, cfg_path)
             store = ScheduleStore(root / 'scheduled_mails.json')
+            store.update_settings(
+                ScheduleSettings(
+                    morning_time='20:25',
+                    morning_time_end='20:35',
+                    morning_step_seconds=60,
+                )
+            )
             svc = MailService(
                 _DummyDaemon(), cfg_path, state_path, store
             )
             svc.state.send_jitter['2026-12-02'] = {
-                'morning': 300,
+                'morning': 360,
                 'afternoon': 0,
             }
             item = ScheduledMail(
                 id='2026-12-02|morning',
                 date='2026-12-02',
                 slot='morning',
-                scheduled_at='2026-12-02 20:29',
+                scheduled_at='2026-12-02 20:25',
                 to='team@example.com',
                 subject='工作计划[2026-12-02]',
                 body='项目名称：示例项目\n一、主题：\n    1、今日计划',
@@ -1587,14 +1684,71 @@ class TestWorkSummaryAndSafetyLocks(unittest.TestCase):
 
 
 class TestSendJitterRandom(unittest.TestCase):
-    def test_offset_range_and_never_zero(self) -> None:
-        from netguard.mail import _random_send_offset_seconds
+    def test_range_offset_step_alignment(self) -> None:
+        from netguard.mail import _random_range_offset_seconds
 
+        # 07:50 ~ 08:10，步长 60 秒 → 全部落在 [0, 1200] 且为 60 的整数倍（整分钟）
+        seen_minutes = set()
         for _ in range(1000):
-            value = _random_send_offset_seconds()
-            self.assertGreaterEqual(value, -300)
+            value = _random_range_offset_seconds('07:50', '08:10', 60)
+            self.assertGreaterEqual(value, 0)
+            self.assertLessEqual(value, 1200)
+            self.assertEqual(value % 60, 0)
+            seen_minutes.add(value // 60)
+        self.assertGreater(len(seen_minutes), 10)
+
+        # 18:20 ~ 18:40，步长 120 秒（每 2 分钟一档）
+        for _ in range(500):
+            value = _random_range_offset_seconds('18:20', '18:40', 120)
+            self.assertGreaterEqual(value, 0)
+            self.assertLessEqual(value, 1200)
+            self.assertEqual(value % 120, 0)
+
+        # 07:50 ~ 07:55，步长 30 秒
+        for _ in range(300):
+            value = _random_range_offset_seconds('07:50', '07:55', 30)
+            self.assertGreaterEqual(value, 0)
             self.assertLessEqual(value, 300)
-            self.assertGreaterEqual(abs(value), 60)
+            self.assertEqual(value % 30, 0)
+
+        # 起止相同时恒为 0
+        self.assertEqual(_random_range_offset_seconds('08:00', '08:00', 60), 0)
+        self.assertEqual(_random_range_offset_seconds('08:00', '', 60), 0)
+
+    def test_morning_missed_alert_uses_range_end(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg_path = root / 'mail.ini'
+            state_path = root / 'mail_state.json'
+            sched_path = root / 'scheduled_mails.json'
+            cfg = MailConfig(
+                smtp_enabled=True,
+                smtp_username='me@example.com',
+                mail_to='team@example.com',
+            )
+            save_mail_config(cfg, cfg_path)
+            store = ScheduleStore(sched_path)
+            store.update_settings(
+                ScheduleSettings(
+                    morning_time='07:50',
+                    morning_time_end='08:20',
+                    morning_step_seconds=60,
+                )
+            )
+            svc = MailService(_DummyDaemon(), cfg_path, state_path, store)
+            # 08:20 + 15 分钟 = 08:35 之前不触发早报未发告警
+            alerts_before = svc.get_active_alerts(
+                now=dt.datetime(2026, 12, 2, 8, 30)
+            )
+            self.assertFalse(
+                any(a['key'] == 'morning_missed' for a in alerts_before)
+            )
+            alerts_after = svc.get_active_alerts(
+                now=dt.datetime(2026, 12, 2, 8, 35)
+            )
+            self.assertTrue(
+                any(a['key'] == 'morning_missed' for a in alerts_after)
+            )
 
 
 if __name__ == '__main__':

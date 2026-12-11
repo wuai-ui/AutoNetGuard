@@ -41,8 +41,8 @@ _TAG_RE = re.compile(r'<[^>]+>')
 _HTML_LEAK_RE = re.compile(
     r'(?i)(?:</?(?:html|body|div|br|table|tr|td|span|p)\b|&nbsp;)'
 )
-# 工作台日志机器人在「未填写实际工时」时仍会发送占位邮件。
-# 该邮件正文固定为「没有实际工时填写」，这里只做精确文案匹配（忽略所有空白）。
+# 常见工时/日报系统在「未填写实际工时」时可能发出固定占位草稿。
+# 这里只做精确文案匹配（忽略所有空白），绝不误伤正常正文。
 # 不使用「未完成 / 没有什么 / 无工时」等宽泛规则，避免误伤正常日报内容。
 _NO_WORK_LOG_PHRASE = '没有实际工时填写'
 
@@ -353,7 +353,7 @@ def compute_summary_scan_schedule(
     first_offset_seconds: int = 0,
 ) -> list[tuple[int, dt.datetime]]:
     """计算当日傍晚 3 次日报扫描时间点：
-    1) first_time_hhmm（默认 18:30）+ 当日随机偏移（默认 0，±5 分钟内）
+    1) first_time_hhmm（默认 18:30）+ 当日范围随机偏移（按最小步长整数倍）
     2) 第 1 次后 retry_minutes（默认 18:40）
     3) 当晚断网前 before_disable_minutes（如 20:30 断网 → 20:20）；
        若当晚无断网或该时间早于第 2 次，兜底为第 2 次后 retry_minutes。
@@ -362,7 +362,7 @@ def compute_summary_scan_schedule(
     hour, minute = map(int, hhmm.split(':'))
     retry_gap = max(1, min(60, int(retry_minutes or 10)))
     before_gap = max(1, min(60, int(before_disable_minutes or 10)))
-    offset = max(-600, min(600, int(first_offset_seconds or 0)))
+    offset = max(-86400, min(86400, int(first_offset_seconds or 0)))
 
     slot1 = dt.datetime(
         day.year, day.month, day.day, hour, minute

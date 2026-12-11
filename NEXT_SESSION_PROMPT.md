@@ -19,7 +19,7 @@
 
 ## 2. 项目位置与当前状态
 - Git 仓库：`D:\AutoNetGuard`，远端 `git@github.com:zfstorm/AutoNetGuard.git`，分支 `main`。
-- 运行目录：`D:\ACE\AutoNetGuard`（真实 `mail.ini` / `mail_state.json` / `report_history.json` / `scheduled_mails.json` / `guard.log` 都在这里）。
+- 运行目录：`<部署目录>`（真实 `mail.ini` / `mail_state.json` / `report_history.json` / `scheduled_mails.json` / `guard.log` 都在这里）。
 - 当前版本：以 `src/netguard/__init__.py` 的 `__version__` 为准（交接时为 `2.2.13`）。
 - 当前提交：以 `git -C D:\AutoNetGuard log -1 --oneline` 为准。
 - 运行形态：Windows 托盘程序，管理员权限、单实例；运行进程用
@@ -72,14 +72,14 @@ python -m PyInstaller --noconfirm --clean --onefile --windowed `
 # 停止旧进程，确认无进程后再复制
 Get-Process -Name AutoNetGuard -ErrorAction SilentlyContinue | ForEach-Object { Stop-Process -Id $_.Id -Force }
 Start-Sleep -Seconds 4
-Copy-Item -Force 'D:\AutoNetGuard\AutoNetGuard.exe' 'D:\ACE\AutoNetGuard\AutoNetGuard.exe'
-Copy-Item -Force 'D:\AutoNetGuard\src\auto_net_guard.py' 'D:\ACE\AutoNetGuard\src\auto_net_guard.py'
-Copy-Item -Recurse -Force 'D:\AutoNetGuard\src\netguard' 'D:\ACE\AutoNetGuard\src\'
+Copy-Item -Force 'D:\AutoNetGuard\AutoNetGuard.exe' '<部署目录>\AutoNetGuard.exe'
+Copy-Item -Force 'D:\AutoNetGuard\src\auto_net_guard.py' '<部署目录>\src\auto_net_guard.py'
+Copy-Item -Recurse -Force 'D:\AutoNetGuard\src\netguard' '<部署目录>\src\'
 
 # SessionId=1 启动
 Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{
-  CommandLine = '"D:\ACE\AutoNetGuard\AutoNetGuard.exe" --show'
-  CurrentDirectory = 'D:\ACE\AutoNetGuard'
+  CommandLine = '"<部署目录>\AutoNetGuard.exe" --show'
+  CurrentDirectory = '<部署目录>'
 }
 ```
 

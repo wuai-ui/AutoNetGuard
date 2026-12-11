@@ -109,6 +109,7 @@ class GuardConfig:
     skip_holidays_and_weekends: bool = True
     custom_off_days: str = ''
     custom_work_days: str = ''
+    auto_check_update: bool = True
 
 
 @dataclass
@@ -119,6 +120,7 @@ class RuntimeState:
     disabled_by_app: bool = False
     disabled_adapters: list[str] = field(default_factory=list)
     last_notified_key: str = ''
+    last_update_check_date: str = ''
 
     def is_paused_today(self, now: Optional[datetime] = None) -> bool:
         moment = now or datetime.now()
@@ -180,6 +182,9 @@ def load_config(path: Path = CONFIG_FILE) -> GuardConfig:
         )
         config.custom_off_days = _clean(section.get('custom_off_days'))
         config.custom_work_days = _clean(section.get('custom_work_days'))
+        config.auto_check_update = _safe_bool(
+            section.get('auto_check_update'), True
+        )
 
     if parser.has_section('OneOff'):
         section = parser['OneOff']
@@ -239,6 +244,10 @@ oneoff_enable_at = {oneoff_enable}
 skip_holidays_and_weekends = {'true' if config.skip_holidays_and_weekends else 'false'}
 custom_off_days = {_clean(config.custom_off_days)}
 custom_work_days = {_clean(config.custom_work_days)}
+
+; ===== 在线更新 =====
+; true = 每日启动后在联网窗口内静默检查 GitHub Releases 新版本（仅提示，不强制下载）
+auto_check_update = {'true' if config.auto_check_update else 'false'}
 """
     _atomic_write(path, content)
 
@@ -262,6 +271,9 @@ def load_state(path: Path = STATE_FILE) -> tuple[RuntimeState, bool]:
     state.paused_date = str(data.get('paused_date') or '')
     state.disabled_by_app = bool(data.get('disabled_by_app', False))
     state.last_notified_key = str(data.get('last_notified_key') or '')
+    state.last_update_check_date = str(
+        data.get('last_update_check_date') or ''
+    )
     raw_adapters = data.get('disabled_adapters')
     if isinstance(raw_adapters, list):
         state.disabled_adapters = [str(item) for item in raw_adapters if item]

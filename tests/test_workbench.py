@@ -51,7 +51,7 @@ def _entry() -> dict:
                 'widgetId': 'table-1',
                 'dataConfig': {
                     'dataSource': 'ds-1',
-                    'name': 'get_people_work_log',
+                    'name': workbench.DEFAULT_WORKBENCH_DATASOURCE_NAME,
                     'sourceType': 'externalAPI',
                 },
                 'filter': {'cond': [], 'rel': 'and'},
@@ -176,7 +176,8 @@ class TestWorkbenchPayloadAndTrigger(unittest.TestCase):
         self.assertIn('已发送邮件', result['message'])
         self.assertIn(
             (
-                'https://example.internal:18889/lowcode-service/v1/app/'
+                'https://example.internal:18889'
+                f'{workbench._WORKBENCH_API_PREFIX}/app/'
                 'app-1/dash/queryDashViewData',
                 'POST',
             ),
@@ -288,7 +289,11 @@ class TestMailServiceWorkbenchSchedule(unittest.TestCase):
         """首次扫描时间带当天随机偏移时，工作台触发时间同步顺延。"""
         with tempfile.TemporaryDirectory() as tmp:
             svc = self._service(tmp)
-            cfg = self._cfg()
+            cfg = self._cfg(
+                summary_scan_time='18:30',
+                summary_scan_time_end='18:40',
+                summary_random_step_seconds=60,
+            )
             svc.state.send_jitter['2026-11-30'] = {
                 'morning': 0,
                 'afternoon': 180,

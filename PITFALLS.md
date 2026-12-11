@@ -73,7 +73,7 @@
 
 ---
 
-## B. 公司工作台（苏打 Soda）接口
+## B. 自定义低代码工作台接口
 
 ### B1. 浏览器打不开工作台
 
@@ -84,7 +84,7 @@
 
 ### B2. 验证码不需要识别
 
-- **现象**：登录页有验证码，但接口 `GET /lowcode-service/v1/user/code` 同时返回：
+- **现象**：登录页有验证码，但接口 `GET <API_PREFIX>/user/code` 同时返回：
   ```json
   {"text":"AB12","data":"<svg ...>"}
   ```
@@ -95,7 +95,7 @@
 ### B3. 密码 AES 加密
 
 - **现象**：登录请求里的密码不是明文。
-- **根因**：前端用 AES-128-CBC，key=iv=`1234567890000000`，输出 Hex。
+- **根因**：前端用 AES-128-CBC，key=iv=`<YOUR_16BYTE_KEY>`，输出 Hex。
 - **解决**：`workbench.py` 用 pycryptodome 复现。
 - **经验**：前端硬编码密钥只是混淆，不是安全边界；真正的保护是 TLS 证书校验。
 
@@ -260,7 +260,7 @@
 
 ### E2. 运行目录 ACL 过宽
 
-- **坑**：`D:\ACE\AutoNetGuard` 原为 `Authenticated Users:(M)`，普通本地用户可替换 exe/改 `mail.ini`，而程序以管理员运行 → 本地提权/凭据窃取。
+- **坑**：`<部署目录>` 原为 `Authenticated Users:(M)`，普通本地用户可替换 exe/改 `mail.ini`，而程序以管理员运行 → 本地提权/凭据窃取。
 - **解决**：ACL 收紧到 `Administrators` / `SYSTEM`；修改前 `icacls /save` 备份。
 - **经验**：管理员程序绝不能放在普通用户可写的目录；部署目录权限是安全基线。
 

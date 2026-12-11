@@ -9,6 +9,7 @@ import pystray
 from . import APP_NAME, __version__
 from .daemon import NetGuardDaemon
 from .icons import create_tray_image
+from .updater import open_github_repo
 
 
 class TrayApp:
@@ -106,6 +107,14 @@ class TrayApp:
             pystray.MenuItem(
                 '⚙️ 系统设置',
                 lambda icon, item: daemon.open_main_window('settings'),
+            ),
+            pystray.MenuItem(
+                '🔄 检查更新',
+                lambda icon, item: daemon.open_main_window('update'),
+            ),
+            pystray.MenuItem(
+                '⭐ GitHub 主页（欢迎点星）',
+                lambda icon, item: open_github_repo(),
             ),
             pystray.MenuItem('🌐 切换网卡', self.build_adapter_menu()),
             pystray.MenuItem('📝 打开运行日志', daemon.open_log_file),
